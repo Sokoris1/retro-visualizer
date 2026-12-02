@@ -1,0 +1,1309 @@
+# -*- coding: utf-8 -*-
+"""
+Ретро-визуализатор: окно с крутилками для коротких аудиореактивных фрагментов
+в духе 8-bit, analog horror и low poly. Картинка считается на видеокарте (gpu.py),
+окно — обычный tkinter. Запуск: python visualizer.py   (без окна: python visualizer.py --help)
+"""
+import os
+import sys
+import json
+import time
+import threading
+import traceback
+import platform
+import faulthandler
+
+import numpy as np
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import core as C          # noqa: E402
+
+if len(sys.argv) > 1:     # режим без окна
+    import gpu as G
+    G.main_cli(sys.argv[1:])
+    sys.exit(0)
+
+# --- журнал запуска: всё пишется в консоль и в log.txt рядом с программой
+LOG_PATH = os.path.join(HERE, "log.txt")
+try:
+    LOG = open(LOG_PATH, "w", encoding="utf-8", buffering=1)
+    faulthandler.enable(LOG, all_threads=True)
+except OSError:
+    LOG = None
+
+
+def log(msg):
+    line = time.strftime("%H:%M:%S ") + msg
+    try:
+        print(line, flush=True)
+    except Exception:
+        pass
+    if LOG:
+        LOG.write(line + "\n")
+        LOG.flush()
+
+
+def _excepthook(et, ev, tb):
+    log("ОШИБКА:\n" + "".join(traceback.format_exception(et, ev, tb)))
+
+
+sys.excepthook = _excepthook
+log(f"Старт. Python {platform.python_version()}, {platform.platform()}")
+
+from PIL import Image, ImageTk   # noqa: E402
+import tkinter as tk             # noqa: E402
+from tkinter import ttk, filedialog, messagebox, colorchooser   # noqa: E402
+import gpu as G                  # noqa: E402
+
+# --- проигрывание звука в превью (если pygame не установлен — превью будет без звука)
+try:
+    os.environ["PYGAME_HIDE_SUPPORT_PROMPT"] = "1"
+    import pygame
+    pygame.mixer.pre_init(C.SR, -16, 2, 1024)
+    pygame.mixer.init()
+    MIXER = pygame.mixer.get_init()
+except Exception as _ex:
+    pygame = None
+    MIXER = None
+    log("Звук в превью недоступен: " + str(_ex))
+log(f"Звук для превью: {MIXER}")
+
+PREVIEW_BOX = (640, 360)      # минимальный размер превью; в развёрнутом окне оно растягивается
+PANEL_W = 440                 # ширина панели настроек; на больших экранах увеличивается в main()
+
+
+class ScrollFrame(ttk.Frame):
+    """Прокручиваемая колонка для вкладки с параметрами."""
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.canvas = tk.Canvas(self, highlightthickness=0, width=PANEL_W - 30)
+        sb = ttk.Scrollbar(self, orient="vertical", command=self.canvas.yview)
+        self.inner = ttk.Frame(self.canvas)
+        self.inner.bind("<Configure>", lambda e: self.canvas.configure(scrollregion=self.canvas.bbox("all")))
+        self.win = self.canvas.create_window((0, 0), window=self.inner, anchor="nw")
+        self.canvas.bind("<Configure>", lambda e: self.canvas.itemconfigure(self.win, width=e.width))
+        self.canvas.configure(yscrollcommand=sb.set)
+        self.canvas.pack(side="left", fill="both", expand=True)
+        sb.pack(side="right", fill="y")
+        self.bind("<Enter>", self._on)
+        self.bind("<Leave>", self._off)
+
+    def _on(self, _e):
+        self.canvas.bind_all("<MouseWheel>", self._wheel)
+        self.canvas.bind_all("<Button-4>", lambda e: self.canvas.yview_scroll(-2, "units"))
+        self.canvas.bind_all("<Button-5>", lambda e: self.canvas.yview_scroll(2, "units"))
+
+    def _off(self, _e):
+        self.canvas.unbind_all("<MouseWheel>")
+        self.canvas.unbind_all("<Button-4>")
+        self.canvas.unbind_all("<Button-5>")
+
+    def _wheel(self, e):
+        step = -int(e.delta / 120) if abs(e.delta) >= 120 else (-1 if e.delta > 0 else 1)
+        self.canvas.yview_scroll(step * 2, "units")
+
+    @staticmethod
+    def protect(widget):
+        """Колёсико над полем/списком/ползунком прокручивает панель, а не меняет значение.
+        Иначе при прокрутке незаметно "уезжают" длительность фрагмента, тип фона и т.п."""
+        def wheel(e):
+            sf = widget.master
+            while sf is not None and not isinstance(sf, ScrollFrame):
+                sf = sf.master
+            if sf is not None:
+                if e.num == 4:
+                    sf.canvas.yview_scroll(-2, "units")
+                elif e.num == 5:
+                    sf.canvas.yview_scroll(2, "units")
+                else:
+                    sf._wheel(e)
+            return "break"
+        for ev in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+            widget.bind(ev, wheel)
+        return widget
+
+
+class App:
+    def __init__(self, root, ctx):
+        self.root = root
+        root.title("Ретро-визуализатор")
+        self.vars = {}
+        self.color_buttons = {}
+        self.feat = C.AudioFeatures()          # демо-бит, пока нет трека
+        self.ctx = ctx
+        self.renderer = G.GPURenderer(ctx, preview=True)
+        self.gl_name = ctx.info.get("GL_RENDERER", "")
+        self.job = None
+        self.job_t0 = 0.0
+        self.first_preview = False
+        self.render_ms = 0.0
+        self.frame_times = []
+        self.t = 0.0
+        self.playing = False
+        self.play_t0 = 0.0
+        self.play_wall0 = 0.0
+        self.sound = None
+        self.dirty = True
+        self.scrubbing = False
+        self.photo = None
+        self._loading_preset = False
+
+        self.history, self.hist_pos = [], -1
+        self._restoring = False
+        self._snap_job = None
+        self.build_ui()
+        self.apply_params(C.preset_params("8-bit аркада"))
+        self.preset_var.set("8-bit аркада")
+        self._push_snapshot()
+        self.root.bind_all("<Control-KeyPress>", self._on_ctrl_key)
+        self.update_timeline_range()
+        self.status("Демо-бит 120 BPM. Загрузите свой звук или видео концерта — кнопка слева снизу.")
+        self.tick()
+
+    # ================================================================ UI
+    def build_ui(self):
+        root = self.root
+        style = ttk.Style()
+        try:
+            style.theme_use("clam")
+        except tk.TclError:
+            pass
+        style.configure("Big.TButton", padding=(10, 6))
+        style.configure("Group.TLabelframe.Label", font=("TkDefaultFont", 10, "bold"))
+
+        left = ttk.Frame(root, padding=8)
+        left.grid(row=0, column=0, sticky="nsew")
+        right = ttk.Frame(root, padding=(0, 8, 8, 8), width=PANEL_W)
+        right.grid(row=0, column=1, sticky="ns")
+        root.columnconfigure(0, weight=1)
+        root.rowconfigure(0, weight=1)
+
+        # --- превью
+        pw, ph = PREVIEW_BOX
+        self.preview_holder = tk.Frame(left, width=pw, height=ph, bg="#000000")
+        self.preview_holder.grid(row=0, column=0, columnspan=6, sticky="nsew")
+        self.preview_holder.grid_propagate(False)
+        self.preview = tk.Label(self.preview_holder, bg="#000000", bd=0)
+        self.preview.place(relx=0.5, rely=0.5, anchor="center")
+
+        # --- транспорт
+        self.play_btn = ttk.Button(left, text="▶  Играть", width=12, command=self.toggle_play, style="Big.TButton")
+        self.play_btn.grid(row=1, column=0, pady=(8, 2), sticky="w")
+        self.timeline_var = tk.DoubleVar(value=0.0)
+        self.timeline = tk.Scale(left, from_=0, to=60, resolution=0.01, orient="horizontal",
+                                 variable=self.timeline_var, showvalue=False, length=pw - 260,
+                                 sliderlength=14, width=14)
+        self.timeline.grid(row=1, column=1, columnspan=4, sticky="ew", padx=6)
+        self.timeline.bind("<ButtonPress-1>", self._scrub_start)
+        self.timeline.bind("<ButtonRelease-1>", self._scrub_end)
+        self.time_lbl = ttk.Label(left, text="0:00.0 / 1:00.0", width=16, anchor="e")
+        self.time_lbl.grid(row=1, column=5, sticky="e")
+
+        # --- ключевые кадры: полоса с ромбиками под таймлайном + кнопки
+        self.keys = []
+        self.key_edit_dirty = False
+        self._loading_key = False
+        self.key_canvas = tk.Canvas(left, height=20, highlightthickness=0, bg="#2b2b2b")
+        self.key_canvas.grid(row=2, column=1, columnspan=4, sticky="ew", padx=6)
+        self.key_canvas.bind("<Button-1>", self._key_click)
+        self.key_canvas.bind("<Button-3>", self._key_rclick)
+        kr = ttk.Frame(left)
+        kr.grid(row=3, column=0, columnspan=6, sticky="ew", pady=(2, 0))
+        ttk.Label(kr, text="Ключи:").pack(side="left")
+        self.key_scope = tk.StringVar(value=C.KEY_SCOPE_NAMES[0])
+        ScrollFrame.protect(ttk.Combobox(kr, textvariable=self.key_scope, values=C.KEY_SCOPE_NAMES,
+                                         state="readonly", width=17)).pack(side="left", padx=(4, 2))
+        ttk.Button(kr, text="◆ Ключ здесь", command=self.add_key).pack(side="left", padx=(2, 2))
+        ttk.Button(kr, text="◀", width=3, command=lambda: self.goto_key(-1)).pack(side="left")
+        ttk.Button(kr, text="▶", width=3, command=lambda: self.goto_key(1)).pack(side="left", padx=(2, 2))
+        ttk.Button(kr, text="✕ Удалить ключ", command=self.delete_key).pack(side="left", padx=2)
+        ttk.Button(kr, text="Очистить", command=self.clear_keys).pack(side="left", padx=2)
+        ttk.Label(kr, text="Переход:").pack(side="left", padx=(8, 2))
+        self.key_ease = tk.StringVar(value=C.KEY_EASE[0])
+        ScrollFrame.protect(ttk.Combobox(kr, textvariable=self.key_ease, values=C.KEY_EASE, state="readonly",
+                                         width=9)).pack(side="left")
+        self.key_ease.trace_add("write", lambda *_a: setattr(self, "dirty", True))
+        self.anim_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(kr, text="Анимация", variable=self.anim_var,
+                        command=lambda: setattr(self, "dirty", True)).pack(side="left", padx=6)
+        self.key_lbl = ttk.Label(kr, text="", foreground="#666")
+        self.key_lbl.pack(side="left", padx=4)
+
+        row2 = ttk.Frame(left)
+        row2.grid(row=4, column=0, columnspan=6, sticky="ew", pady=(4, 0))
+        ttk.Button(row2, text="⇤ К началу фрагмента", command=self.goto_clip_start).pack(side="left")
+        ttk.Button(row2, text="Начало фрагмента = сейчас", command=self.mark_start).pack(side="left", padx=6)
+        self.loop_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(row2, text="Крутить только фрагмент", variable=self.loop_var).pack(side="left", padx=6)
+        self.safe_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(row2, text="Безопасная зона (9:16)", variable=self.safe_var,
+                        command=lambda: setattr(self, "dirty", True)).pack(side="left", padx=6)
+        self.clip_lbl = ttk.Label(row2, text="")
+        self.clip_lbl.pack(side="right")
+
+        row3 = ttk.Frame(left)
+        row3.grid(row=5, column=0, columnspan=6, sticky="ew", pady=(10, 0))
+        ttk.Button(row3, text="🎵 Загрузить звук / видео…", command=self.load_audio,
+                   style="Big.TButton").pack(side="left")
+        self.audio_lbl = ttk.Label(row3, text="(демо-бит)", foreground="#666")
+        self.audio_lbl.pack(side="left", padx=8)
+
+        # громкость прослушивания (на итоговый MP4 не влияет — там своя, на вкладке «Звук и рендер»)
+        self.vol_pct_lbl = ttk.Label(row3, text="80%", width=5, anchor="e")
+        self.vol_pct_lbl.pack(side="right")
+        self.vol_var = tk.IntVar(value=80)
+        vol = tk.Scale(row3, from_=0, to=100, orient="horizontal", variable=self.vol_var, showvalue=False,
+                       length=130, sliderlength=12, width=12, highlightthickness=0, bd=0,
+                       command=lambda _v: self._apply_volume(from_slider=True))
+        vol.pack(side="right", padx=(4, 0))
+        vol.bind("<MouseWheel>", lambda e: self._nudge_volume(5 if e.delta > 0 else -5))
+        vol.bind("<Button-4>", lambda e: self._nudge_volume(5))
+        vol.bind("<Button-5>", lambda e: self._nudge_volume(-5))
+        self.muted = False
+        self.mute_btn = ttk.Button(row3, text="🔊", width=3, command=self.toggle_mute)
+        self.mute_btn.pack(side="right")
+        ttk.Label(row3, text="Громкость:").pack(side="right", padx=(10, 2))
+
+        row4 = ttk.Frame(left)
+        row4.grid(row=6, column=0, columnspan=6, sticky="ew", pady=(10, 0))
+        self.render_btn = ttk.Button(row4, text="🎬 Рендер фрагмента в MP4", command=self.start_render,
+                                     style="Big.TButton")
+        self.render_btn.pack(side="left")
+        ttk.Button(row4, text="🖼 Кадр в PNG", command=self.save_png).pack(side="left", padx=6)
+        self.cancel_btn = ttk.Button(row4, text="Отмена", command=self.cancel_render, state="disabled")
+        self.cancel_btn.pack(side="left")
+        self.progress = ttk.Progressbar(row4, length=200, mode="determinate")
+        self.progress.pack(side="left", padx=8, fill="x", expand=True)
+
+        self.status_lbl = ttk.Label(left, text="", foreground="#444", wraplength=pw)
+        left.bind("<Configure>", lambda e: self.status_lbl.configure(wraplength=max(300, e.width - 24)))
+        self.status_lbl.grid(row=7, column=0, columnspan=6, sticky="w", pady=(8, 0))
+        self.perf_lbl = ttk.Label(left, text="", foreground="#888")
+        self.perf_lbl.grid(row=8, column=0, columnspan=6, sticky="w", pady=(2, 0))
+        left.columnconfigure(1, weight=1)
+        left.rowconfigure(0, weight=1)
+
+        # --- справа: пресеты
+        top = ttk.Frame(right)
+        top.pack(fill="x")
+        ttk.Label(top, text="Пресет:").grid(row=0, column=0, sticky="w")
+        self.preset_var = tk.StringVar()
+        cb = ttk.Combobox(top, textvariable=self.preset_var, values=list(C.PRESETS), state="readonly", width=28)
+        cb.grid(row=0, column=1, sticky="ew", padx=4)
+        ScrollFrame.protect(cb)
+        cb.bind("<<ComboboxSelected>>", lambda e: self.load_preset(self.preset_var.get()))
+        ttk.Button(top, text="🎲 Случайно", command=self.randomize).grid(row=0, column=2)
+        ttk.Button(top, text="🎲 Эта вкладка", command=self.randomize_tab).grid(row=0, column=3, padx=(4, 0))
+        bb = ttk.Frame(right)
+        bb.pack(fill="x", pady=(4, 6))
+        ttk.Button(bb, text="Сохранить настройки…", command=self.save_json).pack(side="left")
+        ttk.Button(bb, text="Открыть…", command=self.load_json).pack(side="left", padx=4)
+        ttk.Button(bb, text="Сброс", command=lambda: self.load_preset(self.preset_var.get())).pack(side="left")
+        self.redo_btn = ttk.Button(bb, text="↷", width=3, command=self.redo)
+        self.redo_btn.pack(side="right")
+        self.undo_btn = ttk.Button(bb, text="↶", width=3, command=self.undo)
+        self.undo_btn.pack(side="right", padx=(0, 2))
+        ttk.Label(bb, text="Ctrl+Z / Ctrl+Y", foreground="#888").pack(side="right", padx=4)
+        top.columnconfigure(1, weight=1)
+
+        nb = ttk.Notebook(right, width=PANEL_W)
+        self.nb = nb
+        nb.pack(fill="both", expand=True)
+        for tab_key, tab_name in C.TABS:
+            sf = ScrollFrame(nb)
+            nb.add(sf, text=tab_name)
+            groups = {}
+            layer_frames = {}
+            if tab_key == "text":
+                # переключатель «Надпись 1 / 2 / 3»: показываем настройки только выбранной
+                sel = ttk.Frame(sf.inner)
+                sel.pack(fill="x", padx=4, pady=(6, 2))
+                ttk.Label(sel, text="Редактировать:").pack(side="left", padx=(2, 6))
+                self.layer_var = tk.IntVar(value=1)
+                self.layer_btns = {}
+                holder = ttk.Frame(sf.inner)
+                for li in range(1, C.TEXT_LAYERS + 1):
+                    rb = ttk.Radiobutton(sel, text=f"Надпись {li}", value=li, variable=self.layer_var,
+                                         style="Toolbutton", command=self._show_layer)
+                    rb.pack(side="left", padx=2)
+                    self.layer_btns[li] = rb
+                    layer_frames[li] = ttk.Frame(holder)
+                ttk.Label(sf.inner, text="Чтобы текст ехал лентами: «Движение» → «Лента по горизонтали» "
+                          "и «Рядов» больше одного — соседние ряды поедут навстречу друг другу. "
+                          "«Появление и уход» привязаны к началу и концу фрагмента. Поток заполняет ряд "
+                          "со скоростью ленты: если ряды долго наполняются — прибавьте «Скорость».",
+                          foreground="#666", wraplength=PANEL_W - 60).pack(fill="x", padx=8, pady=(0, 2))
+                holder.pack(fill="x")
+                self.layer_frames = layer_frames
+            for spec in C.SPEC:
+                if spec["tab"] != tab_key:
+                    continue
+                gname = spec["group"] or ""
+                if gname not in groups:
+                    parent, title = sf.inner, gname
+                    if gname.startswith("Надпись ") and " · " in gname:
+                        li = int(gname.split(" ")[1])
+                        parent, title = layer_frames[li], gname.split(" · ", 1)[1]
+                    lf = ttk.LabelFrame(parent, text=title, padding=(8, 4), style="Group.TLabelframe")
+                    lf.pack(fill="x", padx=4, pady=4)
+                    lf.columnconfigure(0, weight=1)
+                    groups[gname] = lf
+                self.make_control(groups[gname], spec)
+            if tab_key == "text":
+                for li in range(1, C.TEXT_LAYERS + 1):
+                    self.vars[C.TK(li, "on")].trace_add("write", lambda *_a: self._update_layer_labels())
+                self._show_layer()
+                self._update_layer_labels()
+            if tab_key == "obj2":
+                ttk.Label(sf.inner, text="«Садится за горизонт» обрезает солнце по линии горизонта — её высота "
+                          "настраивается на вкладке «Фон». Глаз и ударные волны реагируют на найденные удары.",
+                          foreground="#666", wraplength=PANEL_W - 60).pack(fill="x", padx=8, pady=4)
+            if tab_key == "obj":
+                ttk.Label(sf.inner, text="Частицы вылетают из точки, где стоит 3D-фигура (Положение X/Y).",
+                          foreground="#666", wraplength=PANEL_W - 60).pack(fill="x", padx=8, pady=4)
+
+    def _show_layer(self):
+        cur = self.layer_var.get()
+        for li, fr in self.layer_frames.items():
+            if li == cur:
+                fr.pack(fill="x")
+            else:
+                fr.pack_forget()
+
+    def _update_layer_labels(self):
+        for li, rb in self.layer_btns.items():
+            try:
+                on = bool(self.vars[C.TK(li, "on")].get())
+            except (tk.TclError, KeyError):
+                on = False
+            rb.configure(text=f"Надпись {li}" + ("  ●" if on else ""))
+
+    def make_control(self, parent, s):
+        k, kind = s["key"], s["kind"]
+        row = parent.grid_size()[1]
+        if kind in ("float", "int"):
+            var = tk.DoubleVar(value=s["default"]) if kind == "float" else tk.IntVar(value=s["default"])
+            sc = tk.Scale(parent, label=s["label"], from_=s["lo"], to=s["hi"], resolution=s["step"],
+                          orient="horizontal", variable=var, showvalue=True, sliderlength=16, width=10,
+                          highlightthickness=0, bd=0)
+            ScrollFrame.protect(sc)
+            sc.grid(row=row, column=0, columnspan=2, sticky="ew", pady=1)
+        elif kind == "bool":
+            var = tk.BooleanVar(value=s["default"])
+            ttk.Checkbutton(parent, text=s["label"], variable=var).grid(row=row, column=0, columnspan=2,
+                                                                        sticky="w", pady=2)
+        elif kind == "choice":
+            var = tk.StringVar(value=s["default"])
+            ttk.Label(parent, text=s["label"]).grid(row=row, column=0, sticky="w", pady=2)
+            ScrollFrame.protect(ttk.Combobox(parent, textvariable=var, values=s["opts"], state="readonly",
+                                             width=18)).grid(row=row, column=1, sticky="e", pady=2)
+        elif kind == "color":
+            var = tk.StringVar(value=s["default"])
+            ttk.Label(parent, text=s["label"]).grid(row=row, column=0, sticky="w", pady=2)
+            btn = tk.Button(parent, width=8, relief="groove", bg=s["default"], activebackground=s["default"],
+                            command=lambda kk=k: self.pick_color(kk))
+            btn.grid(row=row, column=1, sticky="e", pady=2)
+            self.color_buttons[k] = btn
+            var.trace_add("write", lambda *_a, kk=k: self._sync_color(kk))
+        elif kind == "text":
+            var = tk.StringVar(value=s["default"])
+            ttk.Label(parent, text=s["label"]).grid(row=row, column=0, columnspan=2, sticky="w")
+            ttk.Entry(parent, textvariable=var).grid(row=row + 1, column=0, columnspan=2, sticky="ew", pady=(0, 4))
+        elif kind == "file":
+            var = tk.StringVar(value=s["default"])
+            ttk.Label(parent, text=s["label"]).grid(row=row, column=0, columnspan=2, sticky="w")
+            fr = ttk.Frame(parent)
+            fr.grid(row=row + 1, column=0, columnspan=2, sticky="ew", pady=(0, 4))
+            ttk.Entry(fr, textvariable=var).pack(side="left", fill="x", expand=True)
+            ttk.Button(fr, text="…", width=3, command=lambda kk=k: self.pick_file(kk)).pack(side="left", padx=2)
+            ttk.Button(fr, text="✕", width=3, command=lambda v=var: v.set("")).pack(side="left")
+        elif kind == "num":
+            var = tk.DoubleVar(value=s["default"])
+            ttk.Label(parent, text=s["label"]).grid(row=row, column=0, sticky="w", pady=2)
+            ScrollFrame.protect(ttk.Spinbox(parent, textvariable=var, from_=s["lo"], to=s["hi"],
+                                            increment=s["step"], width=10)).grid(row=row, column=1,
+                                                                                 sticky="e", pady=2)
+        else:
+            return
+        var.trace_add("write", lambda *_a, _k=k: self._changed(_k))
+        self.vars[k] = var
+
+    def _keyed_params(self):
+        """Настройки, которые хранятся хотя бы в одном ключе (их правка требует ◆)."""
+        out = set()
+        for k in self.keys:
+            out.update(k["p"].keys())
+        return out
+
+    def _changed(self, k=None):
+        self.dirty = True
+        if not getattr(self, "_loading_key", False) and self.keys and (k is None or k in self._keyed_params()):
+            self.key_edit_dirty = True
+        if self._restoring:
+            return
+        # запоминаем шаг для Ctrl+Z, когда крутилку отпустили (одно перетаскивание = один шаг)
+        if self._snap_job is not None:
+            self.root.after_cancel(self._snap_job)
+        self._snap_job = self.root.after(450, self._push_snapshot)
+
+    # ------------------------------------------------------------ отмена / повтор
+    def _push_snapshot(self):
+        self._snap_job = None
+        snap = self.params()
+        if self.hist_pos >= 0 and self.history[self.hist_pos] == snap:
+            return
+        self.history = self.history[:self.hist_pos + 1] + [snap]
+        if len(self.history) > 300:
+            self.history = self.history[-300:]
+        self.hist_pos = len(self.history) - 1
+        self._update_undo_buttons()
+
+    def _restore(self, snap):
+        self._restoring = True
+        try:
+            self.apply_params(snap)
+        finally:
+            self._restoring = False
+        self.preset_var.set("")
+
+    def undo(self):
+        if self._snap_job is not None:          # недописанный шаг сначала зафиксировать
+            self.root.after_cancel(self._snap_job)
+            self._push_snapshot()
+        if self.hist_pos <= 0:
+            self.status("Отменять больше нечего.")
+            return
+        self.hist_pos -= 1
+        self._restore(self.history[self.hist_pos])
+        self._update_undo_buttons()
+        self.status(f"Отменено (шаг {self.hist_pos + 1} из {len(self.history)}). Вернуть — Ctrl+Y.")
+
+    def redo(self):
+        if self.hist_pos >= len(self.history) - 1:
+            self.status("Возвращать нечего.")
+            return
+        self.hist_pos += 1
+        self._restore(self.history[self.hist_pos])
+        self._update_undo_buttons()
+        self.status(f"Возвращено (шаг {self.hist_pos + 1} из {len(self.history)}).")
+
+    def _update_undo_buttons(self):
+        try:
+            self.undo_btn.configure(state="normal" if self.hist_pos > 0 else "disabled")
+            self.redo_btn.configure(state="normal" if self.hist_pos < len(self.history) - 1 else "disabled")
+        except (AttributeError, tk.TclError):
+            pass
+
+    def _on_ctrl_key(self, e):
+        ks = (e.keysym or "").lower()
+        win = os.name == "nt"
+        is_z = ks in ("z", "cyrillic_ya") or (win and e.keycode == 90)       # работает и на русской раскладке
+        is_y = ks in ("y", "cyrillic_en") or (win and e.keycode == 89)
+        if is_z and (e.state & 0x1):
+            self.redo()
+            return "break"
+        if is_z:
+            self.undo()
+            return "break"
+        if is_y:
+            self.redo()
+            return "break"
+        return None
+
+    def _sync_color(self, k):
+        c = self.vars[k].get()
+        if len(c) == 7 and c.startswith("#"):
+            try:
+                self.color_buttons[k].configure(bg=c, activebackground=c)
+            except tk.TclError:
+                pass
+
+    def pick_color(self, k):
+        res = colorchooser.askcolor(color=self.vars[k].get(), title=C.SPEC_BY_KEY[k]["label"])
+        if res and res[1]:
+            self.vars[k].set(res[1])
+
+    def pick_file(self, k):
+        if k == "vid_path":
+            ft = [("Видео", "*.mp4 *.mov *.mkv *.avi *.webm *.m4v"), ("Все файлы", "*.*")]
+        elif k == "font_path" or k.endswith("_font"):
+            ft = [("Шрифты", "*.ttf *.otf"), ("Все файлы", "*.*")]
+        else:
+            ft = [("Картинки", "*.png *.jpg *.jpeg *.webp *.gif"), ("Все файлы", "*.*")]
+        path = filedialog.askopenfilename(filetypes=ft)
+        if path:
+            self.vars[k].set(path)
+            if k == "logo_path":
+                self.vars["logo_on"].set(True)
+
+    # ============================================================ параметры
+    def params(self):
+        p = {}
+        for k, v in self.vars.items():
+            try:
+                p[k] = v.get()
+            except (tk.TclError, ValueError):
+                p[k] = C.DEFAULTS[k]
+        return p
+
+    def full_params(self):
+        """Настройки панели + ключевые кадры (для рендера, сохранения и проигрывания анимации)."""
+        p = self.params()
+        if self.keys:
+            p["keyframes"] = {"on": bool(self.anim_var.get()), "ease": self.key_ease.get(),
+                              "keys": [{"t": k["t"], "s": C.key_scopes(k), "p": dict(k["p"])}
+                                       for k in self.keys]}
+        return p
+
+    # ------------------------------------------------------------ ключевые кадры
+    def _rel_t(self):
+        return self.t - self.clip_range()[0]
+
+    def _key_at(self, tol=0.06):
+        rel = self._rel_t()
+        best = None
+        for i, k in enumerate(self.keys):
+            if abs(k["t"] - rel) <= tol and (best is None or abs(k["t"] - rel) < abs(self.keys[best]["t"] - rel)):
+                best = i
+        return best
+
+    def add_key(self):
+        s, e = self.clip_range()
+        rel = self.t - s
+        if rel < -0.01 or self.t > e + 0.01:
+            self.status("Ключ ставится внутри фрагмента: передвиньте курсор в пределы «Фрагмент: …».")
+            return
+        rel = max(0.0, round(rel, 3))
+        self._keys_from_preset = False
+        scope = self.key_scope.get()
+        names = C.KEY_SCOPE_PARAMS.get(scope, C.KEY_SCOPE_PARAMS["Всё"])
+        snap = {k: v for k, v in self.params().items() if k in names}
+        i = self._key_at()
+        if i is not None:
+            # в этой точке уже есть ключ — дописываем/обновляем в нём выбранную часть настроек
+            key = self.keys[i]
+            if scope == "Всё":
+                key["p"] = snap
+            else:
+                key["p"].update(snap)
+            key["s"] = C.scopes_for(key["p"])
+            msg = f"Ключ {i + 1}: обновлено «{scope}»."
+        else:
+            self.keys.append({"t": rel, "s": C.scopes_for(snap), "p": snap})
+            self.keys.sort(key=lambda k: k["t"])
+            msg = f"Ключ «{scope}» добавлен на {rel:.2f} с от начала фрагмента."
+        self.key_edit_dirty = False
+        self.dirty = True
+        same = [k for k in self.keys if set(snap) & set(k["p"])]
+        hint = "" if len(same) > 1 else " Перейдите в другой момент, измените настройки и поставьте ещё ключ."
+        self.status(msg + hint)
+
+    def _load_key(self, i):
+        k = self.keys[i]
+        p = self.full_params()
+        p["clip_start"] = self.clip_range()[0]
+        p["keyframes"]["on"] = True
+        ev = C.eval_keys(p, p["clip_start"] + k["t"])     # панель = то, что видно в этот момент
+        ev = {kk: v for kk, v in ev.items() if kk in self._keyed_params()}
+        sc = C.key_scopes(k)
+        if len(sc) == 1:
+            self.key_scope.set(sc[0])
+        self._loading_key = True
+        self._restoring = True
+        try:
+            self.apply_params(ev)
+        finally:
+            self._loading_key = False
+            self._restoring = False
+        self.key_edit_dirty = False
+        self.seek_to(self.clip_range()[0] + k["t"])
+        self.status(f"Ключ {i + 1} из {len(self.keys)} ({k['t']:.2f} с): {', '.join(sc)}. "
+                    "Правьте настройки и жмите «◆ Ключ здесь».")
+
+    def goto_key(self, direction):
+        if not self.keys:
+            self.status("Ключей пока нет — поставьте первый кнопкой «◆ Ключ здесь».")
+            return
+        rel = self._rel_t()
+        if direction < 0:
+            cand = [i for i, k in enumerate(self.keys) if k["t"] < rel - 0.02]
+            i = cand[-1] if cand else 0
+        else:
+            cand = [i for i, k in enumerate(self.keys) if k["t"] > rel + 0.02]
+            i = cand[0] if cand else len(self.keys) - 1
+        self.stop()
+        self._load_key(i)
+
+    def delete_key(self):
+        i = self._key_at(0.12)
+        if i is None:
+            self.status("Встаньте на ключ (кнопки ◀ ▶ или щелчок по ромбику), чтобы его удалить.")
+            return
+        key, scope = self.keys[i], self.key_scope.get()
+        sc = C.key_scopes(key)
+        if scope != "Всё" and sc != [scope]:
+            names = C.KEY_SCOPE_PARAMS[scope]
+            if not set(key["p"]) & names:
+                self.status(f"В этом ключе нет «{scope}». В нём: {', '.join(sc)}.")
+                return
+            key["p"] = {k: v for k, v in key["p"].items() if k not in names}
+            key["s"] = C.scopes_for(key["p"])
+            if key["p"]:
+                self.dirty = True
+                self.status(f"Из ключа {i + 1} убрано «{scope}». Осталось: {', '.join(key['s'])}.")
+                return
+        del self.keys[i]
+        self.dirty = True
+        self.status(f"Ключ удалён. Осталось: {len(self.keys)}.")
+
+    def clear_keys(self):
+        if self.keys and messagebox.askyesno("Ключи", f"Удалить все ключи ({len(self.keys)})?"):
+            self.keys = []
+            self.dirty = True
+            self.status("Ключи удалены — снова действуют просто настройки панели.")
+
+    def _key_x(self, t, w):
+        pad = 9
+        dur = max(0.001, self.feat.duration)
+        return pad + (w - 2 * pad) * min(1.0, max(0.0, t / dur))
+
+    def _key_click(self, e):
+        w = self.key_canvas.winfo_width()
+        s = self.clip_range()[0]
+        for i, k in enumerate(self.keys):
+            if abs(self._key_x(s + k["t"], w) - e.x) <= 7:
+                self.stop()
+                self._load_key(i)
+                return
+        pad = 9
+        t = (e.x - pad) / max(1, w - 2 * pad) * self.feat.duration
+        self.seek_to(min(max(0.0, t), self.feat.duration))
+
+    def _key_rclick(self, e):
+        w = self.key_canvas.winfo_width()
+        s = self.clip_range()[0]
+        for i, k in enumerate(self.keys):
+            if abs(self._key_x(s + k["t"], w) - e.x) <= 7:
+                del self.keys[i]
+                self.dirty = True
+                self.status(f"Ключ удалён. Осталось: {len(self.keys)}.")
+                return
+
+    def seek_to(self, t):
+        if self.playing:
+            self.start_at(t)
+        else:
+            self.t = t
+            self.renderer.reset()
+            self.dirty = True
+
+    def _draw_keybar(self):
+        cv = self.key_canvas
+        w = cv.winfo_width()
+        h = int(cv.cget("height"))
+        s, e = self.clip_range()
+        state = (w, round(s, 3), round(e, 3), round(self.t, 2),
+                 tuple((k["t"], tuple(C.key_scopes(k))) for k in self.keys), self.feat.duration,
+                 self.key_edit_dirty)
+        if getattr(self, "_keybar_state", None) == state:
+            return
+        self._keybar_state = state
+        cv.delete("all")
+        x0, x1 = self._key_x(s, w), self._key_x(e, w)
+        cv.create_rectangle(x0, 3, x1, h - 3, fill="#3d4a5c", outline="#5b6f8a")
+        for k in self.keys:
+            x = self._key_x(s + k["t"], w)
+            sc = C.key_scopes(k)
+            if len(sc) == 1:
+                cv.create_polygon(x, 3, x + 6, h / 2, x, h - 3, x - 6, h / 2,
+                                  fill=C.KEY_SCOPE_COLOR.get(sc[0], "#ffc94a"), outline="#000")
+            else:                     # ключ с несколькими частями: ромбик из двух половинок
+                cv.create_polygon(x, 3, x, h - 3, x - 6, h / 2, fill=C.KEY_SCOPE_COLOR.get(sc[0], "#fff"),
+                                  outline="")
+                cv.create_polygon(x, 3, x + 6, h / 2, x, h - 3, fill=C.KEY_SCOPE_COLOR.get(sc[1], "#fff"),
+                                  outline="")
+                cv.create_polygon(x, 3, x + 6, h / 2, x, h - 3, x - 6, h / 2, fill="", outline="#000")
+        xt = self._key_x(self.t, w)
+        cv.create_line(xt, 0, xt, h, fill="#ff4d4d", width=2)
+        n = len(self.keys)
+        if n == 0:
+            txt = "нет ключей — настройки постоянны"
+        else:
+            i = self._key_at()
+            txt = f"{n} шт." + (f" · сейчас ключ {i + 1}: {', '.join(C.key_scopes(self.keys[i]))}"
+                                if i is not None else "")
+            if self.key_edit_dirty:
+                txt += " · ⚠ правки не в ключе — нажмите ◆"
+        self.key_lbl.configure(text=txt)
+
+    def apply_params(self, p):
+        p = dict(p)
+        res = str(p.get("out_res", ""))
+        if res and res not in C.RESOLUTIONS:             # старые настройки: «1920x1080» → «1920x1080 · 16:9»
+            for opt in C.RESOLUTIONS:
+                if opt.startswith(res + " ") and opt != C.RES_PILLAR:
+                    p["out_res"] = opt
+                    break
+        for k, v in p.items():
+            if k in self.vars:
+                try:
+                    self.vars[k].set(v)
+                except tk.TclError:
+                    pass
+        self.renderer.reset()
+        self.dirty = True
+
+    def load_preset(self, name):
+        self.preset_var.set(name)
+        p = C.preset_params(name, base=self.params())
+        kf = p.pop("keyframes", None)
+        self.apply_params(p)
+        extra = ""
+        if kf:                                       # пресет с анимацией: его ключи заменяют текущие
+            self.keys = [dict(k, p=dict(k["p"]), s=list(k.get("s", []))) for k in kf["keys"]]
+            self.key_ease.set(kf.get("ease", C.KEY_EASE[0]))
+            self.anim_var.set(True)
+            self._keys_from_preset = True
+            self.key_edit_dirty = False
+            extra = f" В пресете есть ключи ({len(self.keys)}) — анимация идёт от начала фрагмента."
+        elif getattr(self, "_keys_from_preset", False):
+            self.keys = []                           # ключи прошлого пресета — убираем, свои не трогаем
+            self._keys_from_preset = False
+            self.key_edit_dirty = False
+        self.dirty = True
+        self.status(f"Пресет «{name}». Крутите что угодно — превью меняется сразу." + extra)
+
+    def randomize_tab(self):
+        """Случайные значения только на открытой вкладке, остальное не трогается."""
+        idx = self.nb.index(self.nb.select())
+        tab_key, tab_name = C.TABS[idx]
+        if tab_key == "render":
+            self.status("На вкладке «Звук и рендер» случайничать нечем — выберите другую вкладку.")
+            return
+        cur = self.params()
+        r = C.random_params(cur)
+        new = {}
+        if tab_key == "text":
+            li = self.layer_var.get()
+            for name in ("color", "glitch", "flicker", "shake", "motion", "rows", "angle", "stroke"):
+                new[C.TK(li, name)] = r[C.TK(1, name)]
+            new["tick_bg"] = r["tick_bg"]
+            what = f"«Текст» (надпись {li})"
+        else:
+            for s in C.SPEC:
+                if s["tab"] == tab_key and s["kind"] not in ("text", "file") and not s["key"].startswith(
+                        ("transp_", "key_color")):
+                    new[s["key"]] = r[s["key"]]
+            what = f"«{tab_name}»"
+        self.apply_params(new)
+        self.preset_var.set("")
+        self.status(f"Случайные значения только на вкладке {what}. Не понравилось — Ctrl+Z.")
+
+    def randomize(self):
+        self.apply_params(C.random_params(self.params()))
+        self.preset_var.set("")
+        self.status("Случайная комбинация. Понравилось — сохраните настройки в файл.")
+
+    def save_json(self):
+        path = filedialog.asksaveasfilename(defaultextension=".json", filetypes=[("Настройки", "*.json")],
+                                            initialfile="мой_визуал.json")
+        if path:
+            with open(path, "w", encoding="utf-8") as fh:
+                json.dump(self.full_params(), fh, ensure_ascii=False, indent=2)
+            self.status("Настройки сохранены: " + path + (f" (с ключами: {len(self.keys)})" if self.keys else ""))
+
+    def load_json(self):
+        path = filedialog.askopenfilename(filetypes=[("Настройки", "*.json")])
+        if path:
+            try:
+                with open(path, encoding="utf-8") as fh:
+                    data = json.load(fh)
+                kf = data.pop("keyframes", None)
+                self.apply_params(data)
+                self.keys = list(kf.get("keys", [])) if kf else []
+                self._keys_from_preset = False
+                if kf:
+                    self.key_ease.set(kf.get("ease", C.KEY_EASE[0]))
+                    self.anim_var.set(bool(kf.get("on", True)))
+                self.key_edit_dirty = False
+                self.preset_var.set("")
+                self.status("Настройки загружены: " + path + (f" (ключей: {len(self.keys)})" if self.keys else ""))
+            except Exception as ex:
+                messagebox.showerror("Ошибка", str(ex))
+
+    # ================================================================ звук
+    def load_audio(self):
+        path = filedialog.askopenfilename(title="Звук или видео концерта", filetypes=[
+            ("Аудио и видео", "*.wav *.mp3 *.flac *.ogg *.m4a *.aac *.mp4 *.mov *.mkv *.avi *.webm"),
+            ("Все файлы", "*.*")])
+        if not path:
+            return
+        self.stop()
+        self.status("Читаю и анализирую звук… (длинный файл может занять до минуты)")
+        self.root.config(cursor="watch")
+
+        def work():
+            try:
+                feat = C.AudioFeatures(C.decode_audio(path), path)
+                self.root.after(0, lambda: self._audio_loaded(feat))
+            except Exception as ex:
+                msg = str(ex)
+                self.root.after(0, lambda: self._audio_failed(msg))
+        threading.Thread(target=work, daemon=True).start()
+
+    def _audio_loaded(self, feat):
+        self.root.config(cursor="")
+        self.feat = feat
+        self.update_timeline_range()
+        self.t = 0.0
+        self.vars["clip_start"].set(0.0)
+        self.vars["clip_len"].set(round(min(15.0, feat.duration), 1))
+        self.renderer.reset()
+        self.dirty = True
+        name = os.path.basename(feat.path)
+        self.audio_lbl.configure(text=f"{name}  ({fmt_t(feat.duration)}, ударов найдено: {len(feat.onset_times)})")
+        tip = "" if MIXER else "  (pygame не установлен — превью без звука, в MP4 звук будет)"
+        self.status("Звук загружен. Найдите кусок на таймлайне и нажмите «Начало фрагмента = сейчас»." + tip)
+
+    def _audio_failed(self, msg):
+        self.root.config(cursor="")
+        messagebox.showerror("Не удалось загрузить звук", msg)
+        self.status("Ошибка загрузки звука.")
+
+    def update_timeline_range(self):
+        self.timeline.configure(to=max(1.0, self.feat.duration))
+
+    def _start_sound(self, t0, t1):
+        self._stop_sound()
+        if not (MIXER and self.feat.playable):
+            return
+        try:
+            freq, _fmt, ch = MIXER
+            seg = self.feat.samples[int(t0 * C.SR):int(t1 * C.SR)]
+            if len(seg) < 100:
+                return
+            if freq != C.SR:
+                n = int(len(seg) * freq / C.SR)
+                seg = np.interp(np.linspace(0, len(seg) - 1, n), np.arange(len(seg)), seg)
+            s16 = (np.clip(seg, -1, 1) * 32767).astype(np.int16)
+            arr = np.ascontiguousarray(np.repeat(s16[:, None], ch, axis=1)) if ch > 1 else s16
+            self.sound = pygame.sndarray.make_sound(arr)
+            self.sound.set_volume(self._volume())
+            self.sound.play()
+        except Exception as ex:
+            self.status("Не получилось проиграть звук: " + str(ex))
+
+    def _volume(self):
+        if self.muted:
+            return 0.0
+        try:
+            return max(0.0, min(1.0, int(self.vol_var.get()) / 100.0))
+        except (tk.TclError, ValueError):
+            return 0.8
+
+    def _apply_volume(self, from_slider=False):
+        """Меняет громкость сразу, прямо во время проигрывания."""
+        try:
+            v = int(self.vol_var.get())
+        except (tk.TclError, ValueError):
+            v = 80
+        if from_slider and v > 0:           # тронули ползунок — значит, хотят слышать
+            self.muted = False
+        self.vol_pct_lbl.configure(text=f"{v}%")
+        self.mute_btn.configure(text="🔇" if (self.muted or v == 0) else "🔊")
+        if self.sound is not None:
+            try:
+                self.sound.set_volume(self._volume())
+            except Exception:
+                pass
+
+    def _nudge_volume(self, d):
+        self.vol_var.set(max(0, min(100, int(self.vol_var.get()) + d)))
+        self._apply_volume(from_slider=True)
+        return "break"
+
+    def toggle_mute(self):
+        self.muted = not self.muted
+        if not self.muted and int(self.vol_var.get()) == 0:
+            self.vol_var.set(50)
+        self._apply_volume()
+
+    def _stop_sound(self):
+        if self.sound is not None:
+            try:
+                self.sound.stop()
+            except Exception:
+                pass
+            self.sound = None
+
+    # =========================================================== транспорт
+    def clip_range(self):
+        p = self.params()
+        s = max(0.0, float(p["clip_start"]))
+        e = min(self.feat.duration, s + max(0.5, float(p["clip_len"])))
+        return s, e
+
+    def play_end(self):
+        return self.clip_range()[1] if self.loop_var.get() else self.feat.duration
+
+    def toggle_play(self):
+        if self.playing:
+            self.stop()
+        else:
+            s, e = self.clip_range()
+            if self.loop_var.get() and not (s <= self.t < e):
+                self.t = s
+            if self.t >= self.feat.duration - 0.05:
+                self.t = 0.0
+            self.start_at(self.t)
+
+    def start_at(self, t):
+        self.t = t
+        self.playing = True
+        self.play_t0 = t
+        self.play_wall0 = time.perf_counter()
+        self.renderer.reset()
+        self._start_sound(t, self.play_end())
+        self.play_btn.configure(text="⏸  Пауза")
+
+    def stop(self):
+        self.playing = False
+        self._stop_sound()
+        self.play_btn.configure(text="▶  Играть")
+        self.dirty = True
+
+    def goto_clip_start(self):
+        s, _ = self.clip_range()
+        if self.playing:
+            self.start_at(s)
+        else:
+            self.t = s
+            self.renderer.reset()
+            self.dirty = True
+
+    def mark_start(self):
+        self.vars["clip_start"].set(round(self.t, 2))
+        self.status(f"Начало фрагмента: {fmt_t(self.t)}. Длительность — на вкладке «Звук и рендер».")
+
+    def _scrub_start(self, _e):
+        self.scrubbing = True
+
+    def _scrub_end(self, _e):
+        self.scrubbing = False
+        t = float(self.timeline_var.get())
+        if self.playing:
+            self.start_at(t)
+        else:
+            self.t = t
+            self.dirty = True
+
+    # ============================================================== кадры
+    def preview_size(self):
+        try:
+            W, H = C.parse_res(self.vars["out_res"].get())
+            CW, CH = C.canvas_res(self.vars["out_res"].get())
+        except Exception:
+            W, H, CW, CH = 1920, 1080, 1920, 1080
+        bw = max(320, self.preview_holder.winfo_width())
+        bh = max(180, self.preview_holder.winfo_height())
+        sc = min(bw / CW, bh / CH, 1.0)
+        return max(64, int(W * sc)), max(36, int(H * sc)), W
+
+    def _decorate_preview(self, img, p):
+        """Полосы для «4:3 в 16:9» и рамка безопасной зоны для вертикального видео (только в превью)."""
+        W, H = C.parse_res(p["out_res"])
+        CW, CH = C.canvas_res(p["out_res"])
+        if (CW, CH) != (W, H):
+            sc = img.width / W
+            canvas = Image.new("RGB", (int(round(CW * sc)), img.height), (0, 0, 0))
+            canvas.paste(img, ((canvas.width - img.width) // 2, 0))
+            img = canvas
+        if self.safe_var.get() and CH > CW:
+            arr = np.asarray(img).copy()
+            h, w = arr.shape[:2]
+            x0, x1, y0, y1 = int(w * 0.06), int(w * 0.86), int(h * 0.13), int(h * 0.77)
+            mask = np.ones((h, w), bool)
+            mask[y0:y1, x0:x1] = False
+            arr[mask] = (arr[mask] * 0.45).astype(np.uint8)
+            img = Image.fromarray(arr)
+            from PIL import ImageDraw, ImageFont
+            if not hasattr(self, "_ui_font"):
+                self._ui_font = None
+                for cand in C.FONT_CANDIDATES:
+                    try:
+                        self._ui_font = ImageFont.truetype(cand, 13)
+                        break
+                    except Exception:
+                        pass
+            d = ImageDraw.Draw(img)
+            for i in range(x0, x1, 10):
+                d.line([(i, y0), (min(i + 5, x1), y0)], fill=(255, 220, 0))
+                d.line([(i, y1), (min(i + 5, x1), y1)], fill=(255, 220, 0))
+            for j in range(y0, y1, 10):
+                d.line([(x0, j), (x0, min(j + 5, y1))], fill=(255, 220, 0))
+                d.line([(x1, j), (x1, min(j + 5, y1))], fill=(255, 220, 0))
+            d.text((x0 + 4, y0 + 3), "безопасная зона", fill=(255, 220, 0), font=self._ui_font)
+            d.text((x0 + 4, y1 + 4), "подпись, ник, музыка", fill=(200, 200, 200), font=self._ui_font)
+            d.text((x1 + 3, int(h * 0.45)), "кнопки", fill=(200, 200, 200), font=self._ui_font)
+        return img
+
+    def tick(self):
+        t_start = time.perf_counter()
+        try:
+            if self.playing:
+                self.t = self.play_t0 + (t_start - self.play_wall0)
+                end = self.play_end()
+                if self.t >= end:
+                    if self.loop_var.get():
+                        self.start_at(self.clip_range()[0])
+                    else:
+                        self.t = end
+                        self.stop()
+            elif self.scrubbing:
+                nt = float(self.timeline_var.get())
+                if abs(nt - self.t) > 1e-4:
+                    self.t = nt
+                    self.dirty = True
+            if not self.scrubbing:
+                self.timeline_var.set(self.t)
+            self.time_lbl.configure(text=f"{fmt_t(self.t)} / {fmt_t(self.feat.duration)}")
+            s, e = self.clip_range()
+            self.clip_lbl.configure(text=f"Фрагмент: {fmt_t(s)} – {fmt_t(e)}")
+            self._draw_keybar()
+
+            if self.job is not None:
+                self._job_tick()
+            elif self.playing or self.dirty:
+                self.dirty = False
+                w, h, ref_w = self.preview_size()
+                p = self.params()
+                if self.keys and self.anim_var.get() and (self.playing or not self.key_edit_dirty):
+                    p = self.full_params()          # анимация по ключам
+                fps = int(p["fps"]) if str(p["fps"]).isdigit() else 30
+                t0 = time.perf_counter()
+                self.renderer.render(self.t, p, self.feat, w, h, ref_w=ref_w, frame_idx=int(self.t * fps))
+                img = self._decorate_preview(Image.fromarray(self.renderer.read_rgb()), p)
+                verr = self.renderer.vid_err if str(p.get("vid_bg", "Нет")) != "Нет" or p.get("poly_video") else None
+                if verr and verr != getattr(self, "_last_vid_err", None):
+                    self.status("Видео концерта: " + verr + ". Загрузите видеофайл кнопкой «Загрузить звук / видео» "
+                                "или укажите его на вкладке «Фон» → «Видео концерта».")
+                self._last_vid_err = verr
+                ms = (time.perf_counter() - t0) * 1000
+                self.render_ms = ms if not self.render_ms else self.render_ms * 0.9 + ms * 0.1
+                if self.photo is None or (self.photo.width(), self.photo.height()) != img.size:
+                    self.photo = ImageTk.PhotoImage(img)
+                    self.preview.configure(image=self.photo)
+                else:
+                    self.photo.paste(img)
+                if not self.first_preview:
+                    self.first_preview = True
+                    log(f"Первый кадр превью готов за {ms:.0f} мс ({w}×{h}). Всё работает.")
+                now = time.perf_counter()
+                self.frame_times = [x for x in self.frame_times if now - x < 1.0] + [now]
+                fps_now = len(self.frame_times) if self.playing else 0
+                self.perf_lbl.configure(text=(f"Превью: {fps_now} к/с, " if self.playing else "Превью: ")
+                                        + f"кадр на видеокарте {self.render_ms:.1f} мс, {w}×{h}  |  "
+                                        + self.gl_name)
+        except Exception as ex:
+            msg = "Ошибка отрисовки: " + str(ex)
+            if self.status_lbl.cget("text") != msg:
+                log("ОШИБКА отрисовки:\n" + traceback.format_exc())
+            self.status(msg)
+        elapsed = (time.perf_counter() - t_start) * 1000
+        if self.job is not None:
+            delay = 1
+        elif self.playing:
+            delay = max(1, int(1000 / 60 - elapsed))
+        else:
+            delay = 30
+        self.root.after(delay, self.tick)
+
+    def status(self, text):
+        self.status_lbl.configure(text=text)
+
+    # ============================================================== рендер
+    def save_png(self):
+        p = self.full_params() if (self.keys and self.anim_var.get() and not self.key_edit_dirty) else self.params()
+        W, H = C.parse_res(p["out_res"])
+        path = filedialog.asksaveasfilename(defaultextension=".png", filetypes=[("PNG", "*.png")],
+                                            initialfile=f"кадр_{self.t:.2f}s.png")
+        if not path:
+            return
+        G.render_png(self.ctx, p, self.feat, self.t, path)
+        note = ""
+        if p.get("transp_on"):
+            note = ("  (с прозрачностью)" if G.is_prores(p) else
+                    f"  (на хромакее: {p.get('key_color', 'Зелёный').lower()} фон)")
+        self.status("Кадр сохранён: " + path + note)
+
+    def start_render(self):
+        if self.job is not None:
+            return
+        if self.keys and self.key_edit_dirty and self.anim_var.get():
+            if not messagebox.askyesno("Ключи", "В панели есть правки, которые не сохранены ни в один ключ — "
+                                       "в видео их не будет (анимация идёт по ключам).\n\nВсё равно рендерить?"):
+                return
+        p = self.full_params()
+        s, e = self.clip_range()
+        if e - s < 0.1:
+            messagebox.showwarning("Фрагмент", "Начало фрагмента за пределами трека.")
+            return
+        p["clip_len"] = e - s
+        nfr = int(round((e - s) * int(p["fps"])))
+        prores = G.is_prores(p)
+        if not p.get("transp_on"):
+            fmt_line = "Формат: MP4 (H.264)."
+        elif prores:
+            fmt_line = ("Формат: MOV ProRes 4444 с прозрачностью — тяжёлый файл, "
+                        f"примерно {max(1, int((e - s) * 10))} МБ.")
+        else:
+            fmt_line = (f"Формат: MP4 на хромакее ({p.get('key_color', 'Зелёный').lower()} фон) — "
+                        "в CapCut: «Удалить фон» → «Хромакей».")
+        if not messagebox.askokcancel(
+                "Рендер фрагмента",
+                f"Будет отрендерено: {fmt_t(s)} – {fmt_t(e)}\n"
+                f"Длительность {e - s:.1f} с, {nfr} кадров, {p['out_res']}, {p['fps']} к/с.\n"
+                f"{fmt_line}\n\n"
+                f"Если отрезок не тот — нажмите «Отмена» и поправьте «Начало» и «Длительность» "
+                f"на вкладке «Звук и рендер»."):
+            return
+        base = os.path.splitext(os.path.basename(self.feat.path))[0] if self.feat.path else "visual"
+        ext = ".mov" if prores else ".mp4"
+        suffix = "_alpha" if prores else ("_key" if p.get("transp_on") else "")
+        path = filedialog.asksaveasfilename(defaultextension=ext,
+                                            filetypes=[("Видео MOV" if prores else "Видео MP4", "*" + ext)],
+                                            initialfile=f"{base}_{int(s)}s-{int(e)}s{suffix}{ext}")
+        if not path:
+            return
+        if not path.lower().endswith(ext):
+            path = os.path.splitext(path)[0] + ext
+        self.stop()
+        p["clip_start"] = s
+        try:
+            self.job = G.VideoJob(self.ctx, p, self.feat, path)
+        except Exception as ex:
+            messagebox.showerror("Ошибка рендера", str(ex))
+            return
+        self.job_t0 = time.perf_counter()
+        self.render_btn.configure(state="disabled")
+        self.cancel_btn.configure(state="normal")
+        self.progress.configure(value=0, maximum=100)
+        log(f"Рендер {fmt_t(s)}–{fmt_t(e)} → {path}")
+
+    def cancel_render(self):
+        if self.job is not None:
+            self.job.cancel()
+
+    def _job_tick(self):
+        """Рисует порцию кадров рендера (~50 мс), чтобы окно оставалось живым."""
+        job = self.job
+        try:
+            i, n = job.step(0.05)
+            el = time.perf_counter() - self.job_t0
+            self.progress.configure(value=i * 100 / n)
+            if i:
+                speed = i / max(el, 1e-6) / job.fps
+                self.status(f"Рендер: кадр {i} из {n}, осталось ~{fmt_t(el / i * (n - i))} "
+                            f"(скорость {speed:.1f}× от реального времени)")
+            if job.done:
+                ok = job.finish()
+                self.job = None
+                el = time.perf_counter() - self.job_t0
+                msg = (f"Готово за {fmt_t(el)}! Видео сохранено: " + job.path) if ok else "Рендер отменён."
+                log(msg)
+                self._render_done(msg)
+        except Exception as ex:
+            self.job = None
+            try:
+                job.cancel()
+                job.finish()
+            except Exception:
+                pass
+            log("ОШИБКА рендера:\n" + traceback.format_exc())
+            self._render_done("Ошибка рендера.")
+            messagebox.showerror("Ошибка рендера", str(ex))
+
+    def _render_done(self, msg):
+        self.progress.configure(value=0)
+        self.dirty = True
+        self.render_btn.configure(state="normal")
+        self.cancel_btn.configure(state="disabled")
+        self.status(msg)
+
+
+def fmt_t(s):
+    s = max(0.0, float(s))
+    return f"{int(s // 60)}:{s % 60:04.1f}"
+
+
+def main():
+    if os.name == "nt":
+        try:
+            import ctypes
+            ctypes.windll.shcore.SetProcessDpiAwareness(1)
+        except Exception:
+            pass
+    root = tk.Tk()
+    sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
+    global PANEL_W
+    PANEL_W = max(440, min(600, int(sw * 0.25)))          # на большом экране панель пошире
+    root.minsize(PREVIEW_BOX[0] + PANEL_W + 40, min(sh - 80, 620))
+    root.geometry(f"{min(sw - 60, 1500)}x{min(sh - 100, 900)}+20+20")
+    try:
+        ctx = G.standalone_ctx()
+        info = ctx.info
+        log(f"OpenGL: {info.get('GL_VERSION')} | {info.get('GL_VENDOR')} | {info.get('GL_RENDERER')}")
+        t0 = time.perf_counter()
+        app = App(root, ctx)
+        log(f"Окно и шейдеры готовы за {time.perf_counter() - t0:.2f} с")
+    except Exception as ex:
+        log("ОШИБКА запуска:\n" + traceback.format_exc())
+        messagebox.showerror("Ошибка запуска",
+                             f"Не удалось запустить отрисовку на видеокарте (нужен OpenGL 3.3).\n\n{ex}\n\n"
+                             f"Подробности в файле: {LOG_PATH}")
+        root.destroy()
+        return
+
+    def on_close():
+        if app.job is not None:
+            app.job.cancel()
+            try:
+                app.job.finish()
+            except Exception:
+                pass
+        app._stop_sound()
+        root.destroy()
+    root.protocol("WM_DELETE_WINDOW", on_close)
+
+    # по умолчанию — развернуть на весь экран; F11 — настоящий полный экран, Esc — выйти из него
+    def maximize():
+        try:
+            if sys.platform.startswith("win") or sys.platform == "darwin":
+                root.state("zoomed")
+            else:
+                root.attributes("-zoomed", True)
+        except tk.TclError:
+            root.geometry(f"{sw}x{sh}+0+0")
+
+    def toggle_fullscreen(_e=None):
+        root.attributes("-fullscreen", not bool(root.attributes("-fullscreen")))
+        return "break"
+
+    def leave_fullscreen(_e=None):
+        if root.attributes("-fullscreen"):
+            root.attributes("-fullscreen", False)
+            maximize()
+
+    root.bind("<F11>", toggle_fullscreen)
+    root.bind("<Escape>", leave_fullscreen)
+    root.title("Ретро-визуализатор   (F11 — полный экран)")
+    maximize()
+    log(f"Экран {sw}×{sh}, окно развёрнуто")
+    root.mainloop()
+    log("Окно закрыто.")
+
+
+if __name__ == "__main__":
+    main()
