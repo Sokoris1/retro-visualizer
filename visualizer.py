@@ -55,6 +55,7 @@ from PIL import Image, ImageTk   # noqa: E402
 import tkinter as tk             # noqa: E402
 from tkinter import ttk, filedialog, messagebox, colorchooser   # noqa: E402
 import gpu as G                  # noqa: E402
+import theme as T                # noqa: E402
 
 # --- проигрывание звука в превью (если pygame не установлен — превью будет без звука)
 try:
@@ -77,10 +78,11 @@ class ScrollFrame(ttk.Frame):
     """Прокручиваемая колонка для вкладки с параметрами."""
 
     def __init__(self, parent):
-        super().__init__(parent)
-        self.canvas = tk.Canvas(self, highlightthickness=0, width=PANEL_W - 30)
+        super().__init__(parent, style="Panel.TFrame")
+        self.canvas = tk.Canvas(self, highlightthickness=0, width=PANEL_W - 30,
+                                bg=T.PALETTE["panel"], bd=0)
         sb = ttk.Scrollbar(self, orient="vertical", command=self.canvas.yview)
-        self.inner = ttk.Frame(self.canvas)
+        self.inner = ttk.Frame(self.canvas, style="Panel.TFrame")
         self.inner.bind("<Configure>", lambda e: self.canvas.configure(scrollregion=self.canvas.bbox("all")))
         self.win = self.canvas.create_window((0, 0), window=self.inner, anchor="nw")
         self.canvas.bind("<Configure>", lambda e: self.canvas.itemconfigure(self.win, width=e.width))
@@ -153,6 +155,7 @@ class App:
         self.history, self.hist_pos = [], -1
         self._restoring = False
         self._snap_job = None
+        self._resize_job = None
         self.build_ui()
         self.apply_params(C.preset_params("8-bit аркада"))
         self.preset_var.set("8-bit аркада")
@@ -165,147 +168,181 @@ class App:
     # ================================================================ UI
     def build_ui(self):
         root = self.root
-        style = ttk.Style()
-        try:
-            style.theme_use("clam")
-        except tk.TclError:
-            pass
-        style.configure("Big.TButton", padding=(10, 6))
-        style.configure("Group.TLabelframe.Label", font=("TkDefaultFont", 10, "bold"))
+        T.apply_theme(root)
 
-        left = ttk.Frame(root, padding=8)
-        left.grid(row=0, column=0, sticky="nsew")
-        right = ttk.Frame(root, padding=(0, 8, 8, 8), width=PANEL_W)
-        right.grid(row=0, column=1, sticky="ns")
+        header = ttk.Frame(root, style="Header.TFrame", padding=(14, 9))
+        header.grid(row=0, column=0, columnspan=2, sticky="ew")
+        tk.Frame(header, bg=T.PALETTE["amber"], width=3, height=20).pack(side="left", padx=(0, 10))
+        ttk.Label(header, text="Ретро-визуализатор", style="Title.TLabel").pack(side="left")
+        ttk.Label(header, text="8-bit / analog horror / low poly",
+                  style="Subtitle.TLabel").pack(side="left", padx=(12, 0))
+        ttk.Label(header, text="F11 — полный экран", style="Subtitle.TLabel").pack(side="right")
+        ttk.Separator(root, orient="horizontal").grid(row=1, column=0, columnspan=2, sticky="ew")
+
+        left = ttk.Frame(root, padding=(12, 10), style="App.TFrame")
+        left.grid(row=2, column=0, sticky="nsew")
+        right = ttk.Frame(root, padding=(0, 10, 12, 10), width=PANEL_W, style="Panel.TFrame")
+        right.grid(row=2, column=1, sticky="ns")
         root.columnconfigure(0, weight=1)
-        root.rowconfigure(0, weight=1)
+        root.rowconfigure(2, weight=1)
 
-        # --- превью
+        # --- превью в рамке монитора
         pw, ph = PREVIEW_BOX
-        self.preview_holder = tk.Frame(left, width=pw, height=ph, bg="#000000")
-        self.preview_holder.grid(row=0, column=0, columnspan=6, sticky="nsew")
-        self.preview_holder.grid_propagate(False)
-        self.preview = tk.Label(self.preview_holder, bg="#000000", bd=0)
+        self.monitor = tk.Frame(left, bg=T.PALETTE["monitor"], padx=1, pady=1)
+        self.monitor.grid(row=0, column=0, columnspan=6, sticky="nsew")
+        self.preview_holder = tk.Frame(self.monitor, width=pw, height=ph, bg=T.PALETTE["preview"])
+        self.preview_holder.pack(fill="both", expand=True)
+        self.preview_holder.pack_propagate(False)
+        self.preview = tk.Label(self.preview_holder, bg=T.PALETTE["preview"], bd=0)
         self.preview.place(relx=0.5, rely=0.5, anchor="center")
+        self.preview_holder.bind("<Configure>", self._preview_resize)
 
         # --- транспорт
-        self.play_btn = ttk.Button(left, text="▶  Играть", width=12, command=self.toggle_play, style="Big.TButton")
-        self.play_btn.grid(row=1, column=0, pady=(8, 2), sticky="w")
+        self.play_btn = ttk.Button(left, text="▶  Играть", width=12, command=self.toggle_play,
+                                   style="Accent.TButton")
+        self.play_btn.grid(row=1, column=0, pady=(10, 2), sticky="w")
         self.timeline_var = tk.DoubleVar(value=0.0)
         self.timeline = tk.Scale(left, from_=0, to=60, resolution=0.01, orient="horizontal",
                                  variable=self.timeline_var, showvalue=False, length=pw - 260,
                                  sliderlength=14, width=14)
-        self.timeline.grid(row=1, column=1, columnspan=4, sticky="ew", padx=6)
+        T.style_scale(self.timeline, on_panel=False)
+        self.timeline.configure(width=16, sliderlength=16)
+        self.timeline.grid(row=1, column=1, columnspan=4, sticky="ew", padx=8)
         self.timeline.bind("<ButtonPress-1>", self._scrub_start)
         self.timeline.bind("<ButtonRelease-1>", self._scrub_end)
-        self.time_lbl = ttk.Label(left, text="0:00.0 / 1:00.0", width=16, anchor="e")
+        self.time_lbl = ttk.Label(left, text="0:00.0 / 1:00.0", width=16, anchor="e",
+                                  style="AppMono.TLabel")
         self.time_lbl.grid(row=1, column=5, sticky="e")
 
         # --- ключевые кадры: полоса с ромбиками под таймлайном + кнопки
         self.keys = []
         self.key_edit_dirty = False
         self._loading_key = False
-        self.key_canvas = tk.Canvas(left, height=20, highlightthickness=0, bg="#2b2b2b")
-        self.key_canvas.grid(row=2, column=1, columnspan=4, sticky="ew", padx=6)
+        self.key_canvas = tk.Canvas(left, height=24, highlightthickness=0,
+                                    bg=T.PALETTE["surface"], bd=0)
+        self.key_canvas.grid(row=2, column=1, columnspan=4, sticky="ew", padx=8)
         self.key_canvas.bind("<Button-1>", self._key_click)
         self.key_canvas.bind("<Button-3>", self._key_rclick)
-        kr = ttk.Frame(left)
-        kr.grid(row=3, column=0, columnspan=6, sticky="ew", pady=(2, 0))
-        ttk.Label(kr, text="Ключи:").pack(side="left")
+        kr = ttk.Frame(left, style="App.TFrame")
+        kr.grid(row=3, column=0, columnspan=6, sticky="ew", pady=(3, 0))
+        ttk.Label(kr, text="Ключи:", style="AppMuted.TLabel").pack(side="left")
         self.key_scope = tk.StringVar(value=C.KEY_SCOPE_NAMES[0])
         ScrollFrame.protect(ttk.Combobox(kr, textvariable=self.key_scope, values=C.KEY_SCOPE_NAMES,
                                          state="readonly", width=17)).pack(side="left", padx=(4, 2))
         ttk.Button(kr, text="◆ Ключ здесь", command=self.add_key).pack(side="left", padx=(2, 2))
-        ttk.Button(kr, text="◀", width=3, command=lambda: self.goto_key(-1)).pack(side="left")
-        ttk.Button(kr, text="▶", width=3, command=lambda: self.goto_key(1)).pack(side="left", padx=(2, 2))
-        ttk.Button(kr, text="✕ Удалить ключ", command=self.delete_key).pack(side="left", padx=2)
-        ttk.Button(kr, text="Очистить", command=self.clear_keys).pack(side="left", padx=2)
-        ttk.Label(kr, text="Переход:").pack(side="left", padx=(8, 2))
+        ttk.Button(kr, text="◀", width=3, command=lambda: self.goto_key(-1),
+                   style="Icon.TButton").pack(side="left")
+        ttk.Button(kr, text="▶", width=3, command=lambda: self.goto_key(1),
+                   style="Icon.TButton").pack(side="left", padx=(2, 2))
+        ttk.Button(kr, text="✕ Удалить ключ", command=self.delete_key,
+                   style="Ghost.TButton").pack(side="left", padx=2)
+        ttk.Button(kr, text="Очистить", command=self.clear_keys,
+                   style="Ghost.TButton").pack(side="left", padx=2)
+        ttk.Label(kr, text="Переход:", style="AppMuted.TLabel").pack(side="left", padx=(8, 2))
         self.key_ease = tk.StringVar(value=C.KEY_EASE[0])
         ScrollFrame.protect(ttk.Combobox(kr, textvariable=self.key_ease, values=C.KEY_EASE, state="readonly",
                                          width=9)).pack(side="left")
         self.key_ease.trace_add("write", lambda *_a: setattr(self, "dirty", True))
         self.anim_var = tk.BooleanVar(value=True)
         ttk.Checkbutton(kr, text="Анимация", variable=self.anim_var,
+                        style="App.TCheckbutton",
                         command=lambda: setattr(self, "dirty", True)).pack(side="left", padx=6)
-        self.key_lbl = ttk.Label(kr, text="", foreground="#666")
+        self.key_lbl = ttk.Label(kr, text="", style="AppMuted.TLabel")
         self.key_lbl.pack(side="left", padx=4)
 
-        row2 = ttk.Frame(left)
-        row2.grid(row=4, column=0, columnspan=6, sticky="ew", pady=(4, 0))
-        ttk.Button(row2, text="⇤ К началу фрагмента", command=self.goto_clip_start).pack(side="left")
-        ttk.Button(row2, text="Начало фрагмента = сейчас", command=self.mark_start).pack(side="left", padx=6)
+        row2 = ttk.Frame(left, style="App.TFrame")
+        row2.grid(row=4, column=0, columnspan=6, sticky="ew", pady=(5, 0))
+        ttk.Button(row2, text="⇤ К началу фрагмента", command=self.goto_clip_start,
+                   style="Ghost.TButton").pack(side="left")
+        ttk.Button(row2, text="Начало фрагмента = сейчас", command=self.mark_start,
+                   style="Ghost.TButton").pack(side="left", padx=6)
         self.loop_var = tk.BooleanVar(value=True)
-        ttk.Checkbutton(row2, text="Крутить только фрагмент", variable=self.loop_var).pack(side="left", padx=6)
+        ttk.Checkbutton(row2, text="Крутить только фрагмент", variable=self.loop_var,
+                        style="App.TCheckbutton").pack(side="left", padx=6)
         self.safe_var = tk.BooleanVar(value=True)
         ttk.Checkbutton(row2, text="Безопасная зона (9:16)", variable=self.safe_var,
+                        style="App.TCheckbutton",
                         command=lambda: setattr(self, "dirty", True)).pack(side="left", padx=6)
-        self.clip_lbl = ttk.Label(row2, text="")
+        self.clip_lbl = ttk.Label(row2, text="", style="AppMono.TLabel")
         self.clip_lbl.pack(side="right")
 
-        row3 = ttk.Frame(left)
-        row3.grid(row=5, column=0, columnspan=6, sticky="ew", pady=(10, 0))
-        ttk.Button(row3, text="🎵 Загрузить звук / видео…", command=self.load_audio,
+        row3 = ttk.Frame(left, style="App.TFrame")
+        row3.grid(row=5, column=0, columnspan=6, sticky="ew", pady=(12, 0))
+        ttk.Button(row3, text="Загрузить звук / видео…", command=self.load_audio,
                    style="Big.TButton").pack(side="left")
-        self.audio_lbl = ttk.Label(row3, text="(демо-бит)", foreground="#666")
+        self.audio_lbl = ttk.Label(row3, text="(демо-бит)", style="AppMuted.TLabel")
         self.audio_lbl.pack(side="left", padx=8)
 
         # громкость прослушивания (на итоговый MP4 не влияет — там своя, на вкладке «Звук и рендер»)
-        self.vol_pct_lbl = ttk.Label(row3, text="80%", width=5, anchor="e")
+        self.vol_pct_lbl = ttk.Label(row3, text="80%", width=5, anchor="e",
+                                     style="AppMono.TLabel")
         self.vol_pct_lbl.pack(side="right")
         self.vol_var = tk.IntVar(value=80)
         vol = tk.Scale(row3, from_=0, to=100, orient="horizontal", variable=self.vol_var, showvalue=False,
                        length=130, sliderlength=12, width=12, highlightthickness=0, bd=0,
                        command=lambda _v: self._apply_volume(from_slider=True))
+        T.style_scale(vol, on_panel=False)
+        vol.configure(width=12)
         vol.pack(side="right", padx=(4, 0))
         vol.bind("<MouseWheel>", lambda e: self._nudge_volume(5 if e.delta > 0 else -5))
         vol.bind("<Button-4>", lambda e: self._nudge_volume(5))
         vol.bind("<Button-5>", lambda e: self._nudge_volume(-5))
         self.muted = False
-        self.mute_btn = ttk.Button(row3, text="🔊", width=3, command=self.toggle_mute)
+        self.mute_btn = ttk.Button(row3, text="Вкл", width=5, command=self.toggle_mute,
+                                   style="Ghost.TButton")
         self.mute_btn.pack(side="right")
-        ttk.Label(row3, text="Громкость:").pack(side="right", padx=(10, 2))
+        ttk.Label(row3, text="Звук:", style="AppMuted.TLabel").pack(side="right", padx=(10, 2))
 
-        row4 = ttk.Frame(left)
-        row4.grid(row=6, column=0, columnspan=6, sticky="ew", pady=(10, 0))
-        self.render_btn = ttk.Button(row4, text="🎬 Рендер фрагмента в MP4", command=self.start_render,
-                                     style="Big.TButton")
+        row4 = ttk.Frame(left, style="App.TFrame")
+        row4.grid(row=6, column=0, columnspan=6, sticky="ew", pady=(12, 0))
+        self.render_btn = ttk.Button(row4, text="●  Рендер фрагмента", command=self.start_render,
+                                     style="Record.TButton")
         self.render_btn.pack(side="left")
-        ttk.Button(row4, text="🖼 Кадр в PNG", command=self.save_png).pack(side="left", padx=6)
-        self.cancel_btn = ttk.Button(row4, text="Отмена", command=self.cancel_render, state="disabled")
+        ttk.Button(row4, text="Кадр PNG", command=self.save_png,
+                   style="Ghost.TButton").pack(side="left", padx=6)
+        self.cancel_btn = ttk.Button(row4, text="Отмена", command=self.cancel_render, state="disabled",
+                                     style="Ghost.TButton")
         self.cancel_btn.pack(side="left")
-        self.progress = ttk.Progressbar(row4, length=200, mode="determinate")
+        self.progress = ttk.Progressbar(row4, length=200, mode="determinate", style="TProgressbar")
         self.progress.pack(side="left", padx=8, fill="x", expand=True)
 
-        self.status_lbl = ttk.Label(left, text="", foreground="#444", wraplength=pw)
+        self.status_lbl = ttk.Label(left, text="", style="AppMuted.TLabel", wraplength=pw)
         left.bind("<Configure>", lambda e: self.status_lbl.configure(wraplength=max(300, e.width - 24)))
-        self.status_lbl.grid(row=7, column=0, columnspan=6, sticky="w", pady=(8, 0))
-        self.perf_lbl = ttk.Label(left, text="", foreground="#888")
-        self.perf_lbl.grid(row=8, column=0, columnspan=6, sticky="w", pady=(2, 0))
+        self.status_lbl.grid(row=7, column=0, columnspan=6, sticky="w", pady=(9, 0))
+        self.perf_lbl = ttk.Label(left, text="", style="AppMono.TLabel")
+        self.perf_lbl.grid(row=8, column=0, columnspan=6, sticky="w", pady=(3, 0))
         left.columnconfigure(1, weight=1)
         left.rowconfigure(0, weight=1)
 
         # --- справа: пресеты
         top = ttk.Frame(right)
         top.pack(fill="x")
-        ttk.Label(top, text="Пресет:").grid(row=0, column=0, sticky="w")
+        ttk.Label(top, text="Пресет:", style="Muted.TLabel").grid(row=0, column=0, sticky="w")
         self.preset_var = tk.StringVar()
-        cb = ttk.Combobox(top, textvariable=self.preset_var, values=list(C.PRESETS), state="readonly", width=28)
+        cb = ttk.Combobox(top, textvariable=self.preset_var, values=list(C.PRESETS), state="readonly",
+                          width=24)
         cb.grid(row=0, column=1, sticky="ew", padx=4)
         ScrollFrame.protect(cb)
         cb.bind("<<ComboboxSelected>>", lambda e: self.load_preset(self.preset_var.get()))
-        ttk.Button(top, text="🎲 Случайно", command=self.randomize).grid(row=0, column=2)
-        ttk.Button(top, text="🎲 Эта вкладка", command=self.randomize_tab).grid(row=0, column=3, padx=(4, 0))
+        ttk.Button(top, text="Случайно", command=self.randomize,
+                   style="Ghost.TButton").grid(row=0, column=2)
+        ttk.Button(top, text="Эта вкладка", command=self.randomize_tab,
+                   style="Ghost.TButton").grid(row=0, column=3, padx=(4, 0))
         bb = ttk.Frame(right)
-        bb.pack(fill="x", pady=(4, 6))
-        ttk.Button(bb, text="Сохранить настройки…", command=self.save_json).pack(side="left")
-        ttk.Button(bb, text="Открыть…", command=self.load_json).pack(side="left", padx=4)
-        ttk.Button(bb, text="Сброс", command=lambda: self.load_preset(self.preset_var.get())).pack(side="left")
-        self.redo_btn = ttk.Button(bb, text="↷", width=3, command=self.redo)
+        bb.pack(fill="x", pady=(5, 8))
+        ttk.Button(bb, text="Сохранить…", command=self.save_json,
+                   style="Ghost.TButton").pack(side="left")
+        ttk.Button(bb, text="Открыть…", command=self.load_json,
+                   style="Ghost.TButton").pack(side="left", padx=4)
+        ttk.Button(bb, text="Сброс", command=lambda: self.load_preset(self.preset_var.get()),
+                   style="Ghost.TButton").pack(side="left")
+        self.redo_btn = ttk.Button(bb, text="↷", width=3, command=self.redo,
+                                   style="Icon.TButton")
         self.redo_btn.pack(side="right")
-        self.undo_btn = ttk.Button(bb, text="↶", width=3, command=self.undo)
+        self.undo_btn = ttk.Button(bb, text="↶", width=3, command=self.undo,
+                                   style="Icon.TButton")
         self.undo_btn.pack(side="right", padx=(0, 2))
-        ttk.Label(bb, text="Ctrl+Z / Ctrl+Y", foreground="#888").pack(side="right", padx=4)
+        ttk.Label(bb, text="Ctrl+Z / Ctrl+Y", style="Muted.TLabel").pack(side="right", padx=4)
         top.columnconfigure(1, weight=1)
 
         nb = ttk.Notebook(right, width=PANEL_W)
@@ -320,7 +357,7 @@ class App:
                 # переключатель «Надпись 1 / 2 / 3»: показываем настройки только выбранной
                 sel = ttk.Frame(sf.inner)
                 sel.pack(fill="x", padx=4, pady=(6, 2))
-                ttk.Label(sel, text="Редактировать:").pack(side="left", padx=(2, 6))
+                ttk.Label(sel, text="Редактировать:", style="Muted.TLabel").pack(side="left", padx=(2, 6))
                 self.layer_var = tk.IntVar(value=1)
                 self.layer_btns = {}
                 holder = ttk.Frame(sf.inner)
@@ -334,7 +371,7 @@ class App:
                           "и «Рядов» больше одного — соседние ряды поедут навстречу друг другу. "
                           "«Появление и уход» привязаны к началу и концу фрагмента. Поток заполняет ряд "
                           "со скоростью ленты: если ряды долго наполняются — прибавьте «Скорость».",
-                          foreground="#666", wraplength=PANEL_W - 60).pack(fill="x", padx=8, pady=(0, 2))
+                          style="Small.TLabel", wraplength=PANEL_W - 60).pack(fill="x", padx=8, pady=(0, 2))
                 holder.pack(fill="x")
                 self.layer_frames = layer_frames
             for spec in C.SPEC:
@@ -359,10 +396,20 @@ class App:
             if tab_key == "obj2":
                 ttk.Label(sf.inner, text="«Садится за горизонт» обрезает солнце по линии горизонта — её высота "
                           "настраивается на вкладке «Фон». Глаз и ударные волны реагируют на найденные удары.",
-                          foreground="#666", wraplength=PANEL_W - 60).pack(fill="x", padx=8, pady=4)
+                          style="Small.TLabel", wraplength=PANEL_W - 60).pack(fill="x", padx=8, pady=4)
             if tab_key == "obj":
                 ttk.Label(sf.inner, text="Частицы вылетают из точки, где стоит 3D-фигура (Положение X/Y).",
-                          foreground="#666", wraplength=PANEL_W - 60).pack(fill="x", padx=8, pady=4)
+                          style="Small.TLabel", wraplength=PANEL_W - 60).pack(fill="x", padx=8, pady=4)
+        T.apply_dark_titlebar(root)
+
+    def _preview_resize(self, _e):
+        if self._resize_job is not None:
+            self.root.after_cancel(self._resize_job)
+        self._resize_job = self.root.after(120, self._preview_resized)
+
+    def _preview_resized(self):
+        self._resize_job = None
+        self.dirty = True
 
     def _show_layer(self):
         cur = self.layer_var.get()
@@ -385,43 +432,81 @@ class App:
         row = parent.grid_size()[1]
         if kind in ("float", "int"):
             var = tk.DoubleVar(value=s["default"]) if kind == "float" else tk.IntVar(value=s["default"])
-            sc = tk.Scale(parent, label=s["label"], from_=s["lo"], to=s["hi"], resolution=s["step"],
-                          orient="horizontal", variable=var, showvalue=True, sliderlength=16, width=10,
+            box = ttk.Frame(parent)
+            box.grid(row=row, column=0, columnspan=2, sticky="ew", pady=(3, 4))
+            box.columnconfigure(0, weight=1)
+            head = ttk.Frame(box)
+            head.grid(row=0, column=0, sticky="ew")
+            head.columnconfigure(0, weight=1)
+            ttk.Label(head, text=s["label"], wraplength=max(180, PANEL_W - 145),
+                      justify="left").grid(row=0, column=0, sticky="w")
+            value_lbl = ttk.Label(head, text="", style="Mono.TLabel", anchor="e")
+            value_lbl.grid(row=0, column=1, sticky="e", padx=(8, 0))
+            step = float(s["step"] or 0.01)
+            dec = 0 if step >= 1 else (1 if step >= 0.1 else (2 if step >= 0.01 else 3))
+
+            def show_value(*_a):
+                try:
+                    v = var.get()
+                except (tk.TclError, ValueError):
+                    return
+                value_lbl.configure(text=(f"{v:.{dec}f}" if kind == "float" else str(int(v))))
+
+            var.trace_add("write", show_value)
+            show_value()
+            sc = tk.Scale(box, from_=s["lo"], to=s["hi"], resolution=s["step"],
+                          orient="horizontal", variable=var, showvalue=False, sliderlength=16, width=10,
                           highlightthickness=0, bd=0)
+            T.style_scale(sc, on_panel=True)
             ScrollFrame.protect(sc)
-            sc.grid(row=row, column=0, columnspan=2, sticky="ew", pady=1)
+            sc.grid(row=1, column=0, sticky="ew", pady=(1, 0))
         elif kind == "bool":
             var = tk.BooleanVar(value=s["default"])
             ttk.Checkbutton(parent, text=s["label"], variable=var).grid(row=row, column=0, columnspan=2,
                                                                         sticky="w", pady=2)
         elif kind == "choice":
             var = tk.StringVar(value=s["default"])
-            ttk.Label(parent, text=s["label"]).grid(row=row, column=0, sticky="w", pady=2)
-            ScrollFrame.protect(ttk.Combobox(parent, textvariable=var, values=s["opts"], state="readonly",
-                                             width=18)).grid(row=row, column=1, sticky="e", pady=2)
+            opts = s["opts"] or []
+            if max((len(str(o)) for o in opts), default=0) > 22:
+                ttk.Label(parent, text=s["label"], wraplength=PANEL_W - 60,
+                          justify="left").grid(row=row, column=0, columnspan=2, sticky="w", pady=(2, 0))
+                ScrollFrame.protect(ttk.Combobox(parent, textvariable=var, values=opts, state="readonly",
+                                                 width=1)).grid(row=row + 1, column=0, columnspan=2,
+                                                                sticky="ew", pady=(0, 4))
+            else:
+                ttk.Label(parent, text=s["label"], wraplength=max(160, PANEL_W - 230),
+                          justify="left").grid(row=row, column=0, sticky="w", pady=2)
+                ScrollFrame.protect(ttk.Combobox(parent, textvariable=var, values=opts, state="readonly",
+                                                 width=18)).grid(row=row, column=1, sticky="e", pady=2)
         elif kind == "color":
             var = tk.StringVar(value=s["default"])
-            ttk.Label(parent, text=s["label"]).grid(row=row, column=0, sticky="w", pady=2)
-            btn = tk.Button(parent, width=8, relief="groove", bg=s["default"], activebackground=s["default"],
-                            command=lambda kk=k: self.pick_color(kk))
+            ttk.Label(parent, text=s["label"], wraplength=max(160, PANEL_W - 130),
+                      justify="left").grid(row=row, column=0, sticky="w", pady=2)
+            btn = tk.Button(parent, width=8, command=lambda kk=k: self.pick_color(kk))
+            T.style_color_button(btn)
+            T.paint_color_button(btn, s["default"])
             btn.grid(row=row, column=1, sticky="e", pady=2)
             self.color_buttons[k] = btn
             var.trace_add("write", lambda *_a, kk=k: self._sync_color(kk))
         elif kind == "text":
             var = tk.StringVar(value=s["default"])
-            ttk.Label(parent, text=s["label"]).grid(row=row, column=0, columnspan=2, sticky="w")
+            ttk.Label(parent, text=s["label"], wraplength=PANEL_W - 60,
+                      justify="left").grid(row=row, column=0, columnspan=2, sticky="w")
             ttk.Entry(parent, textvariable=var).grid(row=row + 1, column=0, columnspan=2, sticky="ew", pady=(0, 4))
         elif kind == "file":
             var = tk.StringVar(value=s["default"])
-            ttk.Label(parent, text=s["label"]).grid(row=row, column=0, columnspan=2, sticky="w")
+            ttk.Label(parent, text=s["label"], wraplength=PANEL_W - 60,
+                      justify="left").grid(row=row, column=0, columnspan=2, sticky="w")
             fr = ttk.Frame(parent)
             fr.grid(row=row + 1, column=0, columnspan=2, sticky="ew", pady=(0, 4))
             ttk.Entry(fr, textvariable=var).pack(side="left", fill="x", expand=True)
             ttk.Button(fr, text="…", width=3, command=lambda kk=k: self.pick_file(kk)).pack(side="left", padx=2)
-            ttk.Button(fr, text="✕", width=3, command=lambda v=var: v.set("")).pack(side="left")
+            ttk.Button(fr, text="✕", width=3, command=lambda v=var: v.set(""),
+                       style="Ghost.TButton").pack(side="left")
         elif kind == "num":
             var = tk.DoubleVar(value=s["default"])
-            ttk.Label(parent, text=s["label"]).grid(row=row, column=0, sticky="w", pady=2)
+            ttk.Label(parent, text=s["label"], wraplength=max(160, PANEL_W - 230),
+                      justify="left").grid(row=row, column=0, sticky="w", pady=2)
             ScrollFrame.protect(ttk.Spinbox(parent, textvariable=var, from_=s["lo"], to=s["hi"],
                                             increment=s["step"], width=10)).grid(row=row, column=1,
                                                                                  sticky="e", pady=2)
@@ -516,7 +601,7 @@ class App:
         c = self.vars[k].get()
         if len(c) == 7 and c.startswith("#"):
             try:
-                self.color_buttons[k].configure(bg=c, activebackground=c)
+                T.paint_color_button(self.color_buttons[k], c)
             except tk.TclError:
                 pass
 
@@ -712,21 +797,23 @@ class App:
         self._keybar_state = state
         cv.delete("all")
         x0, x1 = self._key_x(s, w), self._key_x(e, w)
-        cv.create_rectangle(x0, 3, x1, h - 3, fill="#3d4a5c", outline="#5b6f8a")
+        cv.create_rectangle(x0, 3, x1, h - 3, fill="#26343B", outline="#4C6B78")
         for k in self.keys:
             x = self._key_x(s + k["t"], w)
             sc = C.key_scopes(k)
             if len(sc) == 1:
                 cv.create_polygon(x, 3, x + 6, h / 2, x, h - 3, x - 6, h / 2,
-                                  fill=C.KEY_SCOPE_COLOR.get(sc[0], "#ffc94a"), outline="#000")
+                                  fill=C.KEY_SCOPE_COLOR.get(sc[0], T.PALETTE["amber"]),
+                                  outline=T.PALETTE["ink"])
             else:                     # ключ с несколькими частями: ромбик из двух половинок
                 cv.create_polygon(x, 3, x, h - 3, x - 6, h / 2, fill=C.KEY_SCOPE_COLOR.get(sc[0], "#fff"),
                                   outline="")
                 cv.create_polygon(x, 3, x + 6, h / 2, x, h - 3, fill=C.KEY_SCOPE_COLOR.get(sc[1], "#fff"),
                                   outline="")
-                cv.create_polygon(x, 3, x + 6, h / 2, x, h - 3, x - 6, h / 2, fill="", outline="#000")
+                cv.create_polygon(x, 3, x + 6, h / 2, x, h - 3, x - 6, h / 2, fill="",
+                                  outline=T.PALETTE["ink"])
         xt = self._key_x(self.t, w)
-        cv.create_line(xt, 0, xt, h, fill="#ff4d4d", width=2)
+        cv.create_line(xt, 0, xt, h, fill=T.PALETTE["signal"], width=2)
         n = len(self.keys)
         if n == 0:
             txt = "нет ключей — настройки постоянны"
@@ -912,7 +999,7 @@ class App:
         if from_slider and v > 0:           # тронули ползунок — значит, хотят слышать
             self.muted = False
         self.vol_pct_lbl.configure(text=f"{v}%")
-        self.mute_btn.configure(text="🔇" if (self.muted or v == 0) else "🔊")
+        self.mute_btn.configure(text="Выкл" if (self.muted or v == 0) else "Вкл")
         if self.sound is not None:
             try:
                 self.sound.set_volume(self._volume())
@@ -1038,15 +1125,17 @@ class App:
                     except Exception:
                         pass
             d = ImageDraw.Draw(img)
+            amber = T.hex_rgb(T.PALETTE["amber"])
+            soft = T.hex_rgb(T.PALETTE["text"])
             for i in range(x0, x1, 10):
-                d.line([(i, y0), (min(i + 5, x1), y0)], fill=(255, 220, 0))
-                d.line([(i, y1), (min(i + 5, x1), y1)], fill=(255, 220, 0))
+                d.line([(i, y0), (min(i + 5, x1), y0)], fill=amber)
+                d.line([(i, y1), (min(i + 5, x1), y1)], fill=amber)
             for j in range(y0, y1, 10):
-                d.line([(x0, j), (x0, min(j + 5, y1))], fill=(255, 220, 0))
-                d.line([(x1, j), (x1, min(j + 5, y1))], fill=(255, 220, 0))
-            d.text((x0 + 4, y0 + 3), "безопасная зона", fill=(255, 220, 0), font=self._ui_font)
-            d.text((x0 + 4, y1 + 4), "подпись, ник, музыка", fill=(200, 200, 200), font=self._ui_font)
-            d.text((x1 + 3, int(h * 0.45)), "кнопки", fill=(200, 200, 200), font=self._ui_font)
+                d.line([(x0, j), (x0, min(j + 5, y1))], fill=amber)
+                d.line([(x1, j), (x1, min(j + 5, y1))], fill=amber)
+            d.text((x0 + 4, y0 + 3), "безопасная зона", fill=amber, font=self._ui_font)
+            d.text((x0 + 4, y1 + 4), "подпись, ник, музыка", fill=soft, font=self._ui_font)
+            d.text((x1 + 3, int(h * 0.45)), "кнопки", fill=soft, font=self._ui_font)
         return img
 
     def tick(self):
@@ -1245,10 +1334,21 @@ def main():
             ctypes.windll.shcore.SetProcessDpiAwareness(1)
         except Exception:
             pass
+    T.enable_dark_mode()
     root = tk.Tk()
+    icon_ico = os.path.join(HERE, "icon.ico")
+    icon_png = os.path.join(HERE, "icon.png")
+    try:
+        if os.name == "nt" and os.path.exists(icon_ico):
+            root.iconbitmap(icon_ico)
+        elif os.path.exists(icon_png):
+            root._icon_img = tk.PhotoImage(file=icon_png)
+            root.iconphoto(True, root._icon_img)
+    except Exception:
+        pass
     sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
     global PANEL_W
-    PANEL_W = max(440, min(600, int(sw * 0.25)))          # на большом экране панель пошире
+    PANEL_W = max(480, min(620, int(sw * 0.26)))          # на большом экране панель пошире
     root.minsize(PREVIEW_BOX[0] + PANEL_W + 40, min(sh - 80, 620))
     root.geometry(f"{min(sw - 60, 1500)}x{min(sh - 100, 900)}+20+20")
     try:
@@ -1300,6 +1400,8 @@ def main():
     root.bind("<Escape>", leave_fullscreen)
     root.title("Ретро-визуализатор   (F11 — полный экран)")
     maximize()
+    root.update_idletasks()
+    T.apply_dark_titlebar(root)
     log(f"Экран {sw}×{sh}, окно развёрнуто")
     root.mainloop()
     log("Окно закрыто.")
