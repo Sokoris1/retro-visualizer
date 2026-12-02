@@ -128,6 +128,46 @@ class ScrollFrame(ttk.Frame):
         return widget
 
 
+class GroupCard(tk.Frame):
+    """Сворачиваемая группа параметров в стиле панели вещания."""
+
+    def __init__(self, parent, title):
+        super().__init__(parent, bg=T.PALETTE["panel"], bd=0,
+                         highlightbackground=T.PALETTE["line"], highlightthickness=1)
+        self.title = title
+        self.keys = []
+        self.layer = None
+        self.expanded = True
+        self.header = tk.Frame(self, bg=T.PALETTE["panel"], cursor="hand2")
+        self.header.pack(fill="x", padx=7, pady=(5, 3))
+        self.chevron = tk.Label(self.header, text="▾", bg=T.PALETTE["panel"],
+                                fg=T.PALETTE["amber"], font=T.FONTS["small"], cursor="hand2")
+        self.chevron.pack(side="left")
+        self.label = tk.Label(self.header, text=title, bg=T.PALETTE["panel"],
+                              fg=T.PALETTE["text"], font=T.FONTS["head_small"],
+                              anchor="w", cursor="hand2")
+        self.label.pack(side="left", padx=(5, 0), fill="x", expand=True)
+        self.body = ttk.Frame(self, style="Panel.TFrame")
+        self.body.pack(fill="x", padx=8, pady=(0, 6))
+        self.body.columnconfigure(0, weight=1)
+        for w in (self.header, self.chevron, self.label):
+            w.bind("<Button-1>", self._toggle)
+
+    def _toggle(self, _e=None):
+        self.set_expanded(not self.expanded)
+        return "break"
+
+    def set_expanded(self, expanded):
+        self.expanded = bool(expanded)
+        if self.expanded:
+            if not self.body.winfo_manager():
+                self.body.pack(fill="x", padx=8, pady=(0, 6))
+            self.chevron.configure(text="▾")
+        else:
+            self.body.pack_forget()
+            self.chevron.configure(text="▸")
+
+
 class App:
     def __init__(self, root, ctx):
         self.root = root
@@ -155,6 +195,18 @@ class App:
         self._panel_params = {}
         self._suspend_changes = False
         self._preset_dirty = False
+        self.param_widgets = {}
+        self.tab_views = {}
+        self._search_active = False
+        self._search_saved_tab = None
+        self._search_saved_expanded = {}
+        self._search_counts = {}
+        self.tab_hints = []
+        self._hint_pack_info = {}
+        self._hint_pack_anchor = {}
+        self.text_selector = None
+        self._text_selector_pack = None
+        self._text_selector_anchor = None
 
         self.history, self.hist_pos = [], -1
         self._restoring = False
@@ -354,18 +406,32 @@ class App:
         ttk.Label(bb, text="Ctrl+Z / Ctrl+Y", style="Muted.TLabel").pack(side="right", padx=4)
         top.columnconfigure(1, weight=1)
 
+        search = ttk.Frame(right)
+        search.pack(fill="x", pady=(0, 5))
+        ttk.Label(search, text="Поиск", style="Muted.TLabel").pack(side="left")
+        self.search_var = tk.StringVar()
+        self.search_entry = ttk.Entry(search, textvariable=self.search_var)
+        self.search_entry.pack(side="left", fill="x", expand=True, padx=(6, 4))
+        ttk.Button(search, text="✕", width=3, command=self.clear_search,
+                   style="Icon.TButton").pack(side="left")
+        self.search_lbl = ttk.Label(right, text="", style="Small.TLabel", wraplength=PANEL_W - 40)
+
         nb = ttk.Notebook(right, width=PANEL_W)
         self.nb = nb
         nb.pack(fill="both", expand=True)
-        for tab_key, tab_name in C.TABS:
+        for tab_index, (tab_key, tab_name) in enumerate(C.TABS):
             sf = ScrollFrame(nb)
             nb.add(sf, text=tab_name)
+            view = {"key": tab_key, "name": tab_name, "index": tab_index,
+                    "frame": sf, "groups": []}
+            self.tab_views[tab_key] = view
             groups = {}
             layer_frames = {}
             if tab_key == "text":
                 # переключатель «Надпись 1 / 2 / 3»: показываем настройки только выбранной
                 sel = ttk.Frame(sf.inner)
                 sel.pack(fill="x", padx=4, pady=(6, 2))
+                self.text_selector = sel
                 ttk.Label(sel, text="Редактировать:", style="Muted.TLabel").pack(side="left", padx=(2, 6))
                 self.layer_var = tk.IntVar(value=1)
                 self.layer_btns = {}
@@ -376,11 +442,13 @@ class App:
                     rb.pack(side="left", padx=2)
                     self.layer_btns[li] = rb
                     layer_frames[li] = ttk.Frame(holder)
-                ttk.Label(sf.inner, text="Чтобы текст ехал лентами: «Движение» → «Лента по горизонтали» "
+                hint = ttk.Label(sf.inner, text="Чтобы текст ехал лентами: «Движение» → «Лента по горизонтали» "
                           "и «Рядов» больше одного — соседние ряды поедут навстречу друг другу. "
                           "«Появление и уход» привязаны к началу и концу фрагмента. Поток заполняет ряд "
                           "со скоростью ленты: если ряды долго наполняются — прибавьте «Скорость».",
-                          style="Small.TLabel", wraplength=PANEL_W - 60).pack(fill="x", padx=8, pady=(0, 2))
+                          style="Small.TLabel", wraplength=PANEL_W - 60)
+                hint.pack(fill="x", padx=8, pady=(0, 2))
+                self.tab_hints.append(hint)
                 holder.pack(fill="x")
                 self.layer_frames = layer_frames
             for spec in C.SPEC:
@@ -392,23 +460,35 @@ class App:
                     if gname.startswith("Надпись ") and " · " in gname:
                         li = int(gname.split(" ")[1])
                         parent, title = layer_frames[li], gname.split(" · ", 1)[1]
-                    lf = ttk.LabelFrame(parent, text=title, padding=(8, 4), style="Group.TLabelframe")
-                    lf.pack(fill="x", padx=4, pady=4)
-                    lf.columnconfigure(0, weight=1)
-                    groups[gname] = lf
-                self.make_control(groups[gname], spec)
+                    group = GroupCard(parent, title)
+                    if gname.startswith("Надпись ") and " · " in gname:
+                        group.layer = int(gname.split(" ")[1])
+                    group.pack(fill="x", padx=4, pady=4)
+                    groups[gname] = group
+                    view["groups"].append(group)
+                group = groups[gname]
+                group.keys.append(spec["key"])
+                self.make_control(group.body, spec)
             if tab_key == "text":
                 for li in range(1, C.TEXT_LAYERS + 1):
                     self.vars[C.TK(li, "on")].trace_add("write", lambda *_a: self._update_layer_labels())
                 self._show_layer()
                 self._update_layer_labels()
             if tab_key == "obj2":
-                ttk.Label(sf.inner, text="«Садится за горизонт» обрезает солнце по линии горизонта — её высота "
+                hint = ttk.Label(sf.inner, text="«Садится за горизонт» обрезает солнце по линии горизонта — её высота "
                           "настраивается на вкладке «Фон». Глаз и ударные волны реагируют на найденные удары.",
-                          style="Small.TLabel", wraplength=PANEL_W - 60).pack(fill="x", padx=8, pady=4)
+                          style="Small.TLabel", wraplength=PANEL_W - 60)
+                hint.pack(fill="x", padx=8, pady=4)
+                self.tab_hints.append(hint)
             if tab_key == "obj":
-                ttk.Label(sf.inner, text="Частицы вылетают из точки, где стоит 3D-фигура (Положение X/Y).",
-                          style="Small.TLabel", wraplength=PANEL_W - 60).pack(fill="x", padx=8, pady=4)
+                hint = ttk.Label(sf.inner, text="Частицы вылетают из точки, где стоит 3D-фигура (Положение X/Y).",
+                          style="Small.TLabel", wraplength=PANEL_W - 60)
+                hint.pack(fill="x", padx=8, pady=4)
+                self.tab_hints.append(hint)
+        self.search_var.trace_add("write", lambda *_a: self._apply_search())
+        self.search_entry.bind("<Escape>", lambda _e: (self.clear_search(), "break")[1])
+        self.root.bind_all("<Control-f>", lambda _e: (self.search_entry.focus_set(), "break")[1])
+        nb.bind("<<NotebookTabChanged>>", lambda _e: self._on_tab_changed())
         T.apply_dark_titlebar(root)
 
     def _preview_resize(self, _e):
@@ -421,12 +501,188 @@ class App:
         self.dirty = True
 
     def _show_layer(self):
+        if getattr(self, "_search_active", False):
+            for fr in self.layer_frames.values():
+                fr.pack(fill="x")
+            return
         cur = self.layer_var.get()
         for li, fr in self.layer_frames.items():
             if li == cur:
                 fr.pack(fill="x")
             else:
                 fr.pack_forget()
+
+    def _match_spec(self, spec, parts):
+        tab_name = dict(C.TABS).get(spec["tab"], "")
+        hay = " ".join((spec["label"], spec["key"], spec.get("group") or "", tab_name)).casefold()
+        hay = hay.replace("ё", "е")
+        return all(part in hay for part in parts)
+
+    def clear_search(self):
+        if self.search_var.get():
+            self.search_var.set("")
+        else:
+            self._apply_search()
+
+    def _on_tab_changed(self):
+        if self._search_active:
+            self._update_search_label()
+
+    def _update_search_label(self):
+        if not getattr(self, "_search_active", False):
+            self.search_lbl.configure(text="")
+            if self.search_lbl.winfo_manager():
+                self.search_lbl.pack_forget()
+            return
+        current = self.nb.select()
+        idx = self.nb.index(current) if current else 0
+        cur_key = C.TABS[idx][0] if 0 <= idx < len(C.TABS) else None
+        n = self._search_counts.get(cur_key, 0)
+        others = [f"{view['name']} ({self._search_counts.get(view['key'], 0)})"
+                  for view in self.tab_views.values()
+                  if view["key"] != cur_key and self._search_counts.get(view["key"], 0)]
+        if n:
+            text = f"Здесь: {n}"
+            if others:
+                text += " · ещё: " + ", ".join(others[:3]) + ("…" if len(others) > 3 else "")
+        elif others:
+            text = "Есть в: " + ", ".join(others[:3]) + ("…" if len(others) > 3 else "")
+        else:
+            text = "Ничего не найдено."
+        self.search_lbl.configure(text=text)
+        if not self.search_lbl.winfo_manager():
+            self.search_lbl.pack(fill="x", pady=(0, 4), before=self.nb)
+
+    def _set_search_ui(self, active):
+        if (not active and self.text_selector is not None and self._text_selector_pack
+                and not self.text_selector.winfo_manager()):
+            info = self._text_selector_pack
+            info.pop("in", None)
+            try:
+                if self._text_selector_anchor is not None and self._text_selector_anchor.winfo_manager():
+                    self.text_selector.pack(before=self._text_selector_anchor, **info)
+                else:
+                    self.text_selector.pack(**info)
+            except tk.TclError:
+                self.text_selector.pack(fill="x", padx=4, pady=(6, 2))
+            self._text_selector_pack = None
+            self._text_selector_anchor = None
+        for hint in self.tab_hints:
+            if active:
+                if hint.winfo_manager():
+                    self._hint_pack_info[id(hint)] = hint.pack_info()
+                    siblings = hint.master.pack_slaves()
+                    try:
+                        pos = siblings.index(hint)
+                        self._hint_pack_anchor[id(hint)] = siblings[pos + 1] if pos + 1 < len(siblings) else None
+                    except ValueError:
+                        self._hint_pack_anchor[id(hint)] = None
+                    hint.pack_forget()
+            else:
+                info = self._hint_pack_info.pop(id(hint), None)
+                anchor = self._hint_pack_anchor.pop(id(hint), None)
+                if info and not hint.winfo_manager():
+                    info.pop("in", None)
+                    try:
+                        if anchor is not None and anchor.winfo_manager():
+                            hint.pack(before=anchor, **info)
+                        else:
+                            hint.pack(**info)
+                    except tk.TclError:
+                        hint.pack(fill="x", padx=8, pady=4)
+        for rb in getattr(self, "layer_btns", {}).values():
+            rb.configure(state="disabled" if active else "normal")
+        if active and self.text_selector is not None and self.text_selector.winfo_manager():
+            self._text_selector_pack = self.text_selector.pack_info()
+            siblings = self.text_selector.master.pack_slaves()
+            try:
+                pos = siblings.index(self.text_selector)
+                self._text_selector_anchor = siblings[pos + 1] if pos + 1 < len(siblings) else None
+            except ValueError:
+                self._text_selector_anchor = None
+            self.text_selector.pack_forget()
+        text_view = self.tab_views.get("text")
+        if text_view:
+            for group in text_view["groups"]:
+                if group.layer:
+                    group.label.configure(text=(f"Надпись {group.layer} · {group.title}"
+                                                if active else group.title))
+
+    def _apply_search(self):
+        if not getattr(self, "tab_views", None):
+            return
+        query = self.search_var.get().strip().casefold().replace("ё", "е")
+        active = bool(query)
+        parts = query.split()
+        was_active = self._search_active
+        current = self.nb.select()
+        cur_index = self.nb.index(current) if current else 0
+
+        if active and not was_active:
+            self._search_saved_tab = cur_index
+            self._search_saved_expanded = {
+                id(group): group.expanded
+                for view in self.tab_views.values() for group in view["groups"]
+            }
+        elif not active and was_active:
+            self._search_active = False
+            for view in self.tab_views.values():
+                for group in view["groups"]:
+                    if id(group) in self._search_saved_expanded:
+                        group.set_expanded(self._search_saved_expanded[id(group)])
+            if self._search_saved_tab is not None:
+                self.nb.select(self._search_saved_tab)
+            self._search_saved_tab = None
+            self._search_saved_expanded = {}
+
+        self._search_active = active
+        self._set_search_ui(active)
+        counts = {}
+        for view in self.tab_views.values():
+            for group in view["groups"]:
+                group.pack_forget()
+            for group in view["groups"]:
+                group_match = active and query in group.title.casefold()
+                if not active:
+                    matched = list(group.keys)
+                    show = True
+                elif group_match:
+                    matched = list(group.keys)
+                    show = True
+                else:
+                    matched = [key for key in group.keys
+                               if self._match_spec(C.SPEC_BY_KEY[key], parts)]
+                    show = bool(matched)
+                if show:
+                    group.pack(fill="x", padx=4, pady=4)
+                    if active:
+                        group.set_expanded(True)
+                for key in group.keys:
+                    visible = (not active) or key in matched
+                    for widget in self.param_widgets.get(key, []):
+                        if visible:
+                            widget.grid()
+                        else:
+                            widget.grid_remove()
+                if active:
+                    counts[view["key"]] = counts.get(view["key"], 0) + len(matched)
+
+        if active:
+            for frame in getattr(self, "layer_frames", {}).values():
+                frame.pack(fill="x")
+        elif "text" in self.tab_views:
+            self._show_layer()
+
+        self._search_counts = counts
+        if active:
+            cur_key = C.TABS[cur_index][0] if 0 <= cur_index < len(C.TABS) else None
+            if not counts.get(cur_key, 0):
+                candidates = [view for view in self.tab_views.values() if counts.get(view["key"], 0)]
+                if candidates:
+                    best = max(candidates, key=lambda view: counts[view["key"]])
+                    self.nb.select(best["index"])
+                    best["frame"].canvas.yview_moveto(0)
+        self._update_search_label()
 
     def _update_layer_labels(self):
         for li, rb in self.layer_btns.items():
@@ -438,6 +694,7 @@ class App:
 
     def make_control(self, parent, s):
         k, kind = s["key"], s["kind"]
+        before = list(parent.winfo_children())
         row = parent.grid_size()[1]
         if kind in ("float", "int"):
             var = tk.DoubleVar(value=s["default"]) if kind == "float" else tk.IntVar(value=s["default"])
@@ -523,6 +780,7 @@ class App:
             return
         var.trace_add("write", lambda *_a, _k=k: self._changed(_k))
         self.vars[k] = var
+        self.param_widgets[k] = [w for w in parent.winfo_children() if w not in before]
 
     def _keyed_params(self):
         """Настройки, которые хранятся хотя бы в одном ключе (их правка требует ◆)."""

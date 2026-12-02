@@ -18,6 +18,7 @@ Windows-focused retro audio visualizer: Tkinter UI, moderngl/GLSL GPU rendering 
 - `gpu.py` — GLSL shaders at the top, `GPURenderer` frame pipeline, `VideoJob` ffmpeg pipe, `render_png`, `main_cli`.
 - `visualizer.py` — Tkinter `App`; widgets are generated from `SPEC`. `tick()` renders preview frames; `VideoJob.step(0.05)` is pumped from the UI thread, while ffmpeg encoding runs in its own thread.
 - `theme.py` — palette, fonts and ttk/tk styles for the «Пульт вещания» theme, plus the Windows dark title bar.
+- UI groups are `GroupCard` objects; `make_control()` registers every control's widgets in `param_widgets`, and `_apply_search()` filters them across tabs with `grid`/`grid_remove`. Keep that mapping when adding custom controls.
 
 ## Changing parameters
 
