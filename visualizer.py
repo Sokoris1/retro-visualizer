@@ -168,6 +168,279 @@ class GroupCard(tk.Frame):
             self.chevron.configure(text="▸")
 
 
+class Timeline(tk.Canvas):
+    """Таймлайн с волной, фрагментом, ключами и зумом."""
+
+    KEY_H = 24
+    WAVE_TOP = 18
+
+    def __init__(self, parent, app):
+        super().__init__(parent, height=86, bg=T.PALETTE["surface"], bd=0,
+                         highlightthickness=0)
+        self.app = app
+        self.view_start = 0.0
+        self.view_end = max(0.1, app.feat.duration)
+        self._scrub = False
+        self._drag_key = None
+        self._drag_moved = False
+        self._drag_x0 = 0
+        self._playhead = None
+        self.bind("<Configure>", lambda _e: self._redraw())
+        self.bind("<ButtonPress-1>", self._press)
+        self.bind("<B1-Motion>", self._motion)
+        self.bind("<ButtonRelease-1>", self._release)
+        self.bind("<Button-3>", self._rclick)
+        self.bind("<Motion>", self._hover)
+        self.bind("<MouseWheel>", self._wheel)
+        self.bind("<Button-4>", lambda e: self._wheel(e, 1))
+        self.bind("<Button-5>", lambda e: self._wheel(e, -1))
+        self._redraw()
+
+    # ------------------------------------------------------------ геометрия
+    def duration(self):
+        return max(0.1, float(self.app.feat.duration))
+
+    def key_top(self):
+        return max(self.WAVE_TOP + 8, self.winfo_height() - self.KEY_H)
+
+    def _x(self, t):
+        w = max(2, self.winfo_width() - 2)
+        span = max(1e-6, self.view_end - self.view_start)
+        return 1 + (float(t) - self.view_start) / span * (w - 2)
+
+    def _t(self, x):
+        w = max(2, self.winfo_width() - 2)
+        span = max(1e-6, self.view_end - self.view_start)
+        return self.view_start + (float(x) - 1) / max(1, w - 2) * span
+
+    def view_text(self):
+        return f"{fmt_t(self.view_start)} – {fmt_t(self.view_end)}"
+
+    def _clamp_view(self):
+        d = self.duration()
+        span = min(d, max(0.5, self.view_end - self.view_start))
+        start = min(max(0.0, self.view_start), max(0.0, d - span))
+        self.view_start, self.view_end = start, start + span
+
+    # ------------------------------------------------------------ масштаб
+    def fit_all(self):
+        self.view_start, self.view_end = 0.0, self.duration()
+        self._redraw()
+        self.app._timeline_view_changed()
+
+    def fit_clip(self):
+        s, e = self.app.clip_range()
+        if e - s < 0.1:
+            return
+        self.view_start, self.view_end = s, e
+        self._clamp_view()
+        self._redraw()
+        self.app._timeline_view_changed()
+
+    def zoom(self, factor, x=None):
+        d = self.duration()
+        span = self.view_end - self.view_start
+        if span <= 0:
+            return
+        new_span = min(d, max(0.5, span / factor))
+        if abs(new_span - span) < 1e-4:
+            return
+        anchor = self._t(self.winfo_width() / 2 if x is None else x)
+        fraction = (anchor - self.view_start) / span
+        self.view_start = anchor - fraction * new_span
+        self.view_end = self.view_start + new_span
+        self._clamp_view()
+        self._redraw()
+        self.app._timeline_view_changed()
+
+    # ------------------------------------------------------------ отрисовка
+    def refresh(self):
+        self._redraw()
+
+    def refresh_keys(self):
+        self._draw_keys()
+        self.app._update_key_label()
+
+    def _redraw(self):
+        self.delete("all")
+        self._playhead = None
+        self._draw_background()
+        self._draw_keys()
+        self.set_playhead(self.app.t)
+
+    def _draw_background(self):
+        w = max(2, self.winfo_width())
+        h = max(2, self.winfo_height())
+        top = self.WAVE_TOP
+        kt = self.key_top()
+        p = T.PALETTE
+        clip_s, clip_e = self.app.clip_range()
+        x0, x1 = self._x(clip_s), self._x(clip_e)
+
+        self.create_rectangle(0, 0, w, h, fill=p["surface"], outline="")
+        self.create_rectangle(x0, 0, x1, h, fill="#1D3036", outline="")
+        self.create_rectangle(0, kt, w, h, fill="#0F1113", outline="")
+        self.create_line(0, kt, w, kt, fill=p["line"], width=1)
+        self.create_line(x0, 0, x0, h, fill="#4C6B78", width=1)
+        self.create_line(x1, 0, x1, h, fill="#4C6B78", width=1)
+        self.create_line(0, top - 3, w, top - 3, fill=p["line"], width=1)
+
+        # сетка времени
+        span = max(1e-6, self.view_end - self.view_start)
+        steps = (0.1, 0.25, 0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 1800, 3600)
+        target = max(3, min(6, int(max(2, self.winfo_width()) / 90)))
+        step = next((s for s in steps if span / s <= target), 3600)
+        t = np.ceil(self.view_start / step) * step
+        while t <= self.view_end + 1e-9:
+            x = self._x(t)
+            self.create_line(x, top - 3, x, kt - 1, fill="#223035", width=1)
+            self.create_text(x + 3, 2, text=fmt_t(t), anchor="nw",
+                             fill=p["muted"], font=T.FONTS["mono_small"])
+            t += step
+
+        vol = np.asarray(self.app.feat.vol, dtype=float)
+        if len(vol):
+            mid = (top + kt - 7) / 2
+            amp = max(1.0, (kt - top - 9) / 2)
+            last_beat = -999
+            for x in range(2, w - 2):
+                t0, t1 = self._t(x), self._t(x + 1)
+                i0 = max(0, min(len(vol) - 1, int(t0 * C.FEAT_RATE)))
+                i1 = max(i0 + 1, min(len(vol), int(t1 * C.FEAT_RATE) + 1))
+                a = float(vol[i0:i1].max()) if i1 > i0 else 0.0
+                if a > 0.005:
+                    self.create_line(x, mid - a * amp, x, mid + a * amp,
+                                     fill="#42636E", width=1)
+            onsets = np.asarray(self.app.feat.onset_times)
+            if len(onsets):
+                lo = np.searchsorted(onsets, self.view_start)
+                hi = np.searchsorted(onsets, self.view_end)
+                for beat in onsets[lo:hi]:
+                    x = self._x(beat)
+                    if x - last_beat >= 3:
+                        self.create_line(x, kt - 7, x, kt - 1, fill="#6D5B35", width=1)
+                        last_beat = x
+
+    def _draw_keys(self):
+        self.delete("keys")
+        p = T.PALETTE
+        kt = self.key_top()
+        h = max(2, self.winfo_height())
+        cy = (kt + h) / 2
+        clip_s = self.app.clip_range()[0]
+        for key in self.app.keys:
+            t = clip_s + float(key["t"])
+            if not (self.view_start <= t <= self.view_end):
+                continue
+            x = self._x(t)
+            sc = C.key_scopes(key)
+            if len(sc) == 1:
+                color = C.KEY_SCOPE_COLOR.get(sc[0], p["amber"])
+                self.create_polygon(x, kt + 3, x + 6, cy, x, h - 3, x - 6, cy,
+                                    fill=color, outline=p["ink"], tags="keys")
+            else:
+                self.create_polygon(x, kt + 3, x, h - 3, x - 6, cy,
+                                    fill=C.KEY_SCOPE_COLOR.get(sc[0], "#fff"),
+                                    outline="", tags="keys")
+                self.create_polygon(x, kt + 3, x + 6, cy, x, h - 3,
+                                    fill=C.KEY_SCOPE_COLOR.get(sc[1], "#fff"),
+                                    outline="", tags="keys")
+                self.create_polygon(x, kt + 3, x + 6, cy, x, h - 3, x - 6, cy,
+                                    fill="", outline=p["ink"], tags="keys")
+        if self._playhead is not None:
+            self.tag_raise(self._playhead)
+
+    def set_playhead(self, t):
+        h = max(2, self.winfo_height())
+        if self._playhead is None:
+            self._playhead = self.create_line(0, 0, 0, h, fill=T.PALETTE["signal"], width=2)
+        x = self._x(t)
+        if self.view_start <= t <= self.view_end:
+            self.coords(self._playhead, x, 0, x, h)
+            self.itemconfigure(self._playhead, state="normal")
+            self.tag_raise(self._playhead)
+        else:
+            self.itemconfigure(self._playhead, state="hidden")
+
+    # ------------------------------------------------------------ мышь
+    def _key_index(self, x, y):
+        if y < self.key_top() - 4:
+            return None
+        clip_s = self.app.clip_range()[0]
+        best = None
+        for i, key in enumerate(self.app.keys):
+            t = clip_s + float(key["t"])
+            if not (self.view_start <= t <= self.view_end):
+                continue
+            d = abs(self._x(t) - x)
+            if d <= 8 and (best is None or d < best[0]):
+                best = (d, i)
+        return best[1] if best else None
+
+    def _press(self, e):
+        i = self._key_index(e.x, e.y)
+        if i is not None:
+            self._drag_key = i
+            self._drag_moved = False
+            self._drag_x0 = e.x
+            return
+        self._scrub = True
+        self._drag_x0 = e.x
+        self.app.timeline_scrub(self._t(e.x))
+
+    def _motion(self, e):
+        if self._drag_key is not None:
+            if abs(e.x - self._drag_x0) > 2:
+                self._drag_moved = True
+            if self._drag_moved and self._drag_key < len(self.app.keys):
+                s, end = self.app.clip_range()
+                rel = min(max(0.0, self._t(e.x) - s), max(0.0, end - s))
+                self.app.keys[self._drag_key]["t"] = round(rel, 3)
+                self.app.dirty = True
+                self._draw_keys()
+                self.app._update_key_label()
+            return
+        if self._scrub:
+            self.app.timeline_scrub(self._t(e.x))
+
+    def _release(self, e):
+        if self._drag_key is not None:
+            i = self._drag_key
+            self._drag_key = None
+            if i < len(self.app.keys):
+                if self._drag_moved:
+                    self.app.keys.sort(key=lambda k: k["t"])
+                    self.app.status("Положение ключа изменено. Ctrl+Z — вернуть.")
+                    self.app._commit_snapshot()
+                    self._redraw()
+                else:
+                    self.app.stop()
+                    self.app._load_key(i)
+            self._drag_moved = False
+            return
+        if self._scrub:
+            self._scrub = False
+            self.app.timeline_scrub_end(self._t(e.x))
+
+    def _rclick(self, e):
+        i = self._key_index(e.x, e.y)
+        if i is not None:
+            self.app.remove_key(i)
+
+    def _hover(self, e):
+        if self._drag_key is not None or self._scrub:
+            self.configure(cursor="")
+        else:
+            self.configure(cursor="hand2" if self._key_index(e.x, e.y) is not None else "")
+
+    def _wheel(self, e, direction=None):
+        if direction is None:
+            direction = 1 if getattr(e, "delta", 0) > 0 else -1
+        factor = 1.25 if direction > 0 else 0.8
+        self.zoom(factor, getattr(e, "x", None))
+        return "break"
+
+
 class App:
     def __init__(self, root, ctx):
         self.root = root
@@ -192,6 +465,9 @@ class App:
         self.scrubbing = False
         self.photo = None
         self._loading_preset = False
+        self.keys = []
+        self.key_edit_dirty = False
+        self._loading_key = False
         self._panel_params = {}
         self._suspend_changes = False
         self._preset_dirty = False
@@ -258,30 +534,29 @@ class App:
         self.play_btn = ttk.Button(left, text="▶  Играть", width=12, command=self.toggle_play,
                                    style="Accent.TButton")
         self.play_btn.grid(row=1, column=0, pady=(10, 2), sticky="w")
-        self.timeline_var = tk.DoubleVar(value=0.0)
-        self.timeline = tk.Scale(left, from_=0, to=60, resolution=0.01, orient="horizontal",
-                                 variable=self.timeline_var, showvalue=False, length=pw - 260,
-                                 sliderlength=14, width=14)
-        T.style_scale(self.timeline, on_panel=False)
-        self.timeline.configure(width=16, sliderlength=16)
-        self.timeline.grid(row=1, column=1, columnspan=4, sticky="ew", padx=8)
-        self.timeline.bind("<ButtonPress-1>", self._scrub_start)
-        self.timeline.bind("<ButtonRelease-1>", self._scrub_end)
+        self.timeline = Timeline(left, self)
+        self.timeline.grid(row=2, column=0, columnspan=6, sticky="ew", pady=(4, 0))
         self.time_lbl = ttk.Label(left, text="0:00.0 / 1:00.0", width=16, anchor="e",
                                   style="AppMono.TLabel")
         self.time_lbl.grid(row=1, column=5, sticky="e")
 
-        # --- ключевые кадры: полоса с ромбиками под таймлайном + кнопки
-        self.keys = []
-        self.key_edit_dirty = False
-        self._loading_key = False
-        self.key_canvas = tk.Canvas(left, height=24, highlightthickness=0,
-                                    bg=T.PALETTE["surface"], bd=0)
-        self.key_canvas.grid(row=2, column=1, columnspan=4, sticky="ew", padx=8)
-        self.key_canvas.bind("<Button-1>", self._key_click)
-        self.key_canvas.bind("<Button-3>", self._key_rclick)
+        # --- масштаб таймлайна
+        zr = ttk.Frame(left, style="App.TFrame")
+        zr.grid(row=3, column=0, columnspan=6, sticky="ew", pady=(3, 0))
+        ttk.Button(zr, text="Весь трек", command=self.timeline_fit_all,
+                   style="Ghost.TButton").pack(side="left")
+        ttk.Button(zr, text="Фрагмент", command=self.timeline_fit_clip,
+                   style="Ghost.TButton").pack(side="left", padx=4)
+        ttk.Button(zr, text="−", width=3, command=lambda: self.timeline.zoom(0.8),
+                   style="Icon.TButton").pack(side="left")
+        ttk.Button(zr, text="+", width=3, command=lambda: self.timeline.zoom(1.25),
+                   style="Icon.TButton").pack(side="left")
+        self.zoom_lbl = ttk.Label(zr, text="", style="AppMono.TLabel")
+        self.zoom_lbl.pack(side="right")
+
+        # --- ключевые кадры: полоса с ромбиками внутри таймлайна + кнопки
         kr = ttk.Frame(left, style="App.TFrame")
-        kr.grid(row=3, column=0, columnspan=6, sticky="ew", pady=(3, 0))
+        kr.grid(row=4, column=0, columnspan=6, sticky="ew", pady=(5, 0))
         ttk.Label(kr, text="Ключи:", style="AppMuted.TLabel").pack(side="left")
         self.key_scope = tk.StringVar(value=C.KEY_SCOPE_NAMES[0])
         ScrollFrame.protect(ttk.Combobox(kr, textvariable=self.key_scope, values=C.KEY_SCOPE_NAMES,
@@ -308,7 +583,7 @@ class App:
         self.key_lbl.pack(side="left", padx=4)
 
         row2 = ttk.Frame(left, style="App.TFrame")
-        row2.grid(row=4, column=0, columnspan=6, sticky="ew", pady=(5, 0))
+        row2.grid(row=5, column=0, columnspan=6, sticky="ew", pady=(5, 0))
         ttk.Button(row2, text="⇤ К началу фрагмента", command=self.goto_clip_start,
                    style="Ghost.TButton").pack(side="left")
         ttk.Button(row2, text="Начало фрагмента = сейчас", command=self.mark_start,
@@ -324,7 +599,7 @@ class App:
         self.clip_lbl.pack(side="right")
 
         row3 = ttk.Frame(left, style="App.TFrame")
-        row3.grid(row=5, column=0, columnspan=6, sticky="ew", pady=(12, 0))
+        row3.grid(row=6, column=0, columnspan=6, sticky="ew", pady=(12, 0))
         ttk.Button(row3, text="Загрузить звук / видео…", command=self.load_audio,
                    style="Big.TButton").pack(side="left")
         self.audio_lbl = ttk.Label(row3, text="(демо-бит)", style="AppMuted.TLabel")
@@ -351,7 +626,7 @@ class App:
         ttk.Label(row3, text="Звук:", style="AppMuted.TLabel").pack(side="right", padx=(10, 2))
 
         row4 = ttk.Frame(left, style="App.TFrame")
-        row4.grid(row=6, column=0, columnspan=6, sticky="ew", pady=(12, 0))
+        row4.grid(row=7, column=0, columnspan=6, sticky="ew", pady=(12, 0))
         self.render_btn = ttk.Button(row4, text="●  Рендер фрагмента", command=self.start_render,
                                      style="Record.TButton")
         self.render_btn.pack(side="left")
@@ -365,9 +640,9 @@ class App:
 
         self.status_lbl = ttk.Label(left, text="", style="AppMuted.TLabel", wraplength=pw)
         left.bind("<Configure>", lambda e: self.status_lbl.configure(wraplength=max(300, e.width - 24)))
-        self.status_lbl.grid(row=7, column=0, columnspan=6, sticky="w", pady=(9, 0))
+        self.status_lbl.grid(row=8, column=0, columnspan=6, sticky="w", pady=(9, 0))
         self.perf_lbl = ttk.Label(left, text="", style="AppMono.TLabel")
-        self.perf_lbl.grid(row=8, column=0, columnspan=6, sticky="w", pady=(3, 0))
+        self.perf_lbl.grid(row=9, column=0, columnspan=6, sticky="w", pady=(3, 0))
         left.columnconfigure(1, weight=1)
         left.rowconfigure(0, weight=1)
 
@@ -799,6 +1074,8 @@ class App:
             except (tk.TclError, ValueError):
                 self._panel_params[k] = C.DEFAULTS.get(k)
         self.dirty = True
+        if k in ("clip_start", "clip_len") and hasattr(self, "timeline"):
+            self.timeline.refresh()
         if not getattr(self, "_loading_key", False) and self.keys and (k is None or k in self._keyed_params()):
             self.key_edit_dirty = True
         if self._restoring:
@@ -874,6 +1151,8 @@ class App:
         self.preset_var.set("")
         self._set_preset_dirty(False)
         self.dirty = True
+        if hasattr(self, "timeline"):
+            self.timeline.refresh()
 
     def undo(self):
         if self._snap_job is not None:          # недописанный шаг сначала зафиксировать
@@ -1011,6 +1290,8 @@ class App:
         hint = "" if len(same) > 1 else " Перейдите в другой момент, измените настройки и поставьте ещё ключ."
         self.status(msg + hint)
         self._commit_snapshot()
+        if hasattr(self, "timeline"):
+            self.timeline.refresh()
 
     def _load_key(self, i):
         k = self.keys[i]
@@ -1066,11 +1347,15 @@ class App:
                 self.dirty = True
                 self.status(f"Из ключа {i + 1} убрано «{scope}». Осталось: {', '.join(key['s'])}.")
                 self._commit_snapshot()
+                if hasattr(self, "timeline"):
+                    self.timeline.refresh()
                 return
         del self.keys[i]
         self.dirty = True
         self.status(f"Ключ удалён. Осталось: {len(self.keys)}.")
         self._commit_snapshot()
+        if hasattr(self, "timeline"):
+            self.timeline.refresh()
 
     def clear_keys(self):
         if self.keys and messagebox.askyesno("Ключи", f"Удалить все ключи ({len(self.keys)})?"):
@@ -1078,73 +1363,19 @@ class App:
             self.dirty = True
             self.status("Ключи удалены — снова действуют просто настройки панели.")
             self._commit_snapshot()
+            if hasattr(self, "timeline"):
+                self.timeline.refresh()
 
-    def _key_x(self, t, w):
-        pad = 9
-        dur = max(0.001, self.feat.duration)
-        return pad + (w - 2 * pad) * min(1.0, max(0.0, t / dur))
-
-    def _key_click(self, e):
-        w = self.key_canvas.winfo_width()
-        s = self.clip_range()[0]
-        for i, k in enumerate(self.keys):
-            if abs(self._key_x(s + k["t"], w) - e.x) <= 7:
-                self.stop()
-                self._load_key(i)
-                return
-        pad = 9
-        t = (e.x - pad) / max(1, w - 2 * pad) * self.feat.duration
-        self.seek_to(min(max(0.0, t), self.feat.duration))
-
-    def _key_rclick(self, e):
-        w = self.key_canvas.winfo_width()
-        s = self.clip_range()[0]
-        for i, k in enumerate(self.keys):
-            if abs(self._key_x(s + k["t"], w) - e.x) <= 7:
-                del self.keys[i]
-                self.dirty = True
-                self.status(f"Ключ удалён. Осталось: {len(self.keys)}.")
-                self._commit_snapshot()
-                return
-
-    def seek_to(self, t):
-        if self.playing:
-            self.start_at(t)
-        else:
-            self.t = t
-            self.renderer.reset()
+    def remove_key(self, index):
+        if 0 <= index < len(self.keys):
+            del self.keys[index]
             self.dirty = True
+            self.status(f"Ключ удалён. Осталось: {len(self.keys)}.")
+            self._commit_snapshot()
+            if hasattr(self, "timeline"):
+                self.timeline.refresh_keys()
 
-    def _draw_keybar(self):
-        cv = self.key_canvas
-        w = cv.winfo_width()
-        h = int(cv.cget("height"))
-        s, e = self.clip_range()
-        state = (w, round(s, 3), round(e, 3), round(self.t, 2),
-                 tuple((k["t"], tuple(C.key_scopes(k))) for k in self.keys), self.feat.duration,
-                 self.key_edit_dirty)
-        if getattr(self, "_keybar_state", None) == state:
-            return
-        self._keybar_state = state
-        cv.delete("all")
-        x0, x1 = self._key_x(s, w), self._key_x(e, w)
-        cv.create_rectangle(x0, 3, x1, h - 3, fill="#26343B", outline="#4C6B78")
-        for k in self.keys:
-            x = self._key_x(s + k["t"], w)
-            sc = C.key_scopes(k)
-            if len(sc) == 1:
-                cv.create_polygon(x, 3, x + 6, h / 2, x, h - 3, x - 6, h / 2,
-                                  fill=C.KEY_SCOPE_COLOR.get(sc[0], T.PALETTE["amber"]),
-                                  outline=T.PALETTE["ink"])
-            else:                     # ключ с несколькими частями: ромбик из двух половинок
-                cv.create_polygon(x, 3, x, h - 3, x - 6, h / 2, fill=C.KEY_SCOPE_COLOR.get(sc[0], "#fff"),
-                                  outline="")
-                cv.create_polygon(x, 3, x + 6, h / 2, x, h - 3, fill=C.KEY_SCOPE_COLOR.get(sc[1], "#fff"),
-                                  outline="")
-                cv.create_polygon(x, 3, x + 6, h / 2, x, h - 3, x - 6, h / 2, fill="",
-                                  outline=T.PALETTE["ink"])
-        xt = self._key_x(self.t, w)
-        cv.create_line(xt, 0, xt, h, fill=T.PALETTE["signal"], width=2)
+    def _update_key_label(self):
         n = len(self.keys)
         if n == 0:
             txt = "нет ключей — настройки постоянны"
@@ -1155,6 +1386,53 @@ class App:
             if self.key_edit_dirty:
                 txt += " · ⚠ правки не в ключе — нажмите ◆"
         self.key_lbl.configure(text=txt)
+
+    def seek_to(self, t):
+        t = min(max(0.0, float(t)), self.feat.duration)
+        if self.playing:
+            self.start_at(t)
+        else:
+            self.t = t
+            self.renderer.reset()
+            self.dirty = True
+            if hasattr(self, "timeline"):
+                self.timeline.set_playhead(t)
+
+    def timeline_scrub(self, t):
+        t = min(max(0.0, float(t)), self.feat.duration)
+        if not self.scrubbing:
+            self.scrubbing = True
+            if self.playing:
+                self._stop_sound()
+        self.t = t
+        self.renderer.reset()
+        self.dirty = True
+        if hasattr(self, "timeline"):
+            self.timeline.set_playhead(t)
+
+    def timeline_scrub_end(self, t):
+        t = min(max(0.0, float(t)), self.feat.duration)
+        self.scrubbing = False
+        if self.playing:
+            self.start_at(t)
+        else:
+            self.t = t
+            self.renderer.reset()
+            self.dirty = True
+            if hasattr(self, "timeline"):
+                self.timeline.set_playhead(t)
+
+    def timeline_fit_all(self):
+        self.timeline.fit_all()
+
+    def timeline_fit_clip(self):
+        self.timeline.fit_clip()
+
+    def _timeline_view_changed(self):
+        if hasattr(self, "zoom_lbl"):
+            self.zoom_lbl.configure(text=self.timeline.view_text())
+        if hasattr(self, "timeline"):
+            self.timeline.set_playhead(self.t)
 
     def apply_params(self, p):
         p = dict(p)
@@ -1177,6 +1455,8 @@ class App:
         self._panel_params = self._read_panel()
         self.renderer.reset()
         self.dirty = True
+        if hasattr(self, "timeline"):
+            self.timeline.refresh()
         if not self._restoring:
             self._schedule_snapshot()
 
@@ -1202,6 +1482,8 @@ class App:
         self.status(f"Пресет «{name}». Крутите что угодно — превью меняется сразу." + extra)
         self._commit_snapshot()
         self._set_preset_dirty(False)
+        if hasattr(self, "timeline"):
+            self.timeline.refresh()
 
     def randomize_tab(self):
         """Случайные значения только на открытой вкладке, остальное не трогается."""
@@ -1264,6 +1546,8 @@ class App:
                 self._set_preset_dirty(False)
                 self.status("Настройки загружены: " + path + (f" (ключей: {len(self.keys)})" if self.keys else ""))
                 self._commit_snapshot()
+                if hasattr(self, "timeline"):
+                    self.timeline.refresh()
             except Exception as ex:
                 messagebox.showerror("Ошибка", str(ex))
 
@@ -1307,7 +1591,8 @@ class App:
         self.status("Ошибка загрузки звука.")
 
     def update_timeline_range(self):
-        self.timeline.configure(to=max(1.0, self.feat.duration))
+        if hasattr(self, "timeline"):
+            self.timeline.fit_all()
 
     def _start_sound(self, t0, t1):
         self._stop_sound()
@@ -1378,9 +1663,12 @@ class App:
             s = max(0.0, float(self._panel_params["clip_start"]))
             length = max(0.5, float(self._panel_params["clip_len"]))
         except (KeyError, TypeError, ValueError):
-            p = self.params()
-            s = max(0.0, float(p["clip_start"]))
-            length = max(0.5, float(p["clip_len"]))
+            try:
+                p = self.params()
+                s = max(0.0, float(p["clip_start"]))
+                length = max(0.5, float(p["clip_len"]))
+            except (KeyError, TypeError, ValueError):
+                s, length = 0.0, 10.0
         e = min(self.feat.duration, s + length)
         return s, e
 
@@ -1424,19 +1712,9 @@ class App:
 
     def mark_start(self):
         self.vars["clip_start"].set(round(self.t, 2))
+        if hasattr(self, "timeline"):
+            self.timeline.refresh()
         self.status(f"Начало фрагмента: {fmt_t(self.t)}. Длительность — на вкладке «Звук и рендер».")
-
-    def _scrub_start(self, _e):
-        self.scrubbing = True
-
-    def _scrub_end(self, _e):
-        self.scrubbing = False
-        t = float(self.timeline_var.get())
-        if self.playing:
-            self.start_at(t)
-        else:
-            self.t = t
-            self.dirty = True
 
     # ============================================================== кадры
     def preview_size(self):
@@ -1493,7 +1771,7 @@ class App:
     def tick(self):
         t_start = time.perf_counter()
         try:
-            if self.playing:
+            if self.playing and not self.scrubbing:
                 self.t = self.play_t0 + (t_start - self.play_wall0)
                 end = self.play_end()
                 if self.t >= end:
@@ -1502,17 +1780,11 @@ class App:
                     else:
                         self.t = end
                         self.stop()
-            elif self.scrubbing:
-                nt = float(self.timeline_var.get())
-                if abs(nt - self.t) > 1e-4:
-                    self.t = nt
-                    self.dirty = True
-            if not self.scrubbing:
-                self.timeline_var.set(self.t)
+            self.timeline.set_playhead(self.t)
             self.time_lbl.configure(text=f"{fmt_t(self.t)} / {fmt_t(self.feat.duration)}")
             s, e = self.clip_range()
             self.clip_lbl.configure(text=f"Фрагмент: {fmt_t(s)} – {fmt_t(e)}")
-            self._draw_keybar()
+            self._update_key_label()
 
             if self.job is not None:
                 self._job_tick()
@@ -1701,7 +1973,7 @@ def main():
     sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
     global PANEL_W
     PANEL_W = max(480, min(620, int(sw * 0.26)))          # на большом экране панель пошире
-    root.minsize(PREVIEW_BOX[0] + PANEL_W + 40, min(sh - 80, 620))
+    root.minsize(PREVIEW_BOX[0] + PANEL_W + 40, min(sh - 80, 760))
     root.geometry(f"{min(sw - 60, 1500)}x{min(sh - 100, 900)}+20+20")
     try:
         ctx = G.standalone_ctx()
