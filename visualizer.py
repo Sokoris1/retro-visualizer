@@ -7,6 +7,7 @@
 import os
 import sys
 import json
+import copy
 import time
 import threading
 import traceback
@@ -151,6 +152,9 @@ class App:
         self.scrubbing = False
         self.photo = None
         self._loading_preset = False
+        self._panel_params = {}
+        self._suspend_changes = False
+        self._preset_dirty = False
 
         self.history, self.hist_pos = [], -1
         self._restoring = False
@@ -159,6 +163,7 @@ class App:
         self.build_ui()
         self.apply_params(C.preset_params("8-bit аркада"))
         self.preset_var.set("8-bit аркада")
+        self._set_preset_dirty(False)
         self._push_snapshot()
         self.root.bind_all("<Control-KeyPress>", self._on_ctrl_key)
         self.update_timeline_range()
@@ -242,11 +247,11 @@ class App:
         self.key_ease = tk.StringVar(value=C.KEY_EASE[0])
         ScrollFrame.protect(ttk.Combobox(kr, textvariable=self.key_ease, values=C.KEY_EASE, state="readonly",
                                          width=9)).pack(side="left")
-        self.key_ease.trace_add("write", lambda *_a: setattr(self, "dirty", True))
+        self.key_ease.trace_add("write", lambda *_a: self._key_settings_changed())
         self.anim_var = tk.BooleanVar(value=True)
         ttk.Checkbutton(kr, text="Анимация", variable=self.anim_var,
                         style="App.TCheckbutton",
-                        command=lambda: setattr(self, "dirty", True)).pack(side="left", padx=6)
+                        command=self._key_settings_changed).pack(side="left", padx=6)
         self.key_lbl = ttk.Label(kr, text="", style="AppMuted.TLabel")
         self.key_lbl.pack(side="left", padx=4)
 
@@ -317,7 +322,11 @@ class App:
         # --- справа: пресеты
         top = ttk.Frame(right)
         top.pack(fill="x")
-        ttk.Label(top, text="Пресет:", style="Muted.TLabel").grid(row=0, column=0, sticky="w")
+        preset_head = ttk.Frame(top)
+        preset_head.grid(row=0, column=0, sticky="w")
+        ttk.Label(preset_head, text="Пресет:", style="Muted.TLabel").pack(side="left")
+        self.preset_dirty_lbl = ttk.Label(preset_head, text="", style="Dirty.TLabel")
+        self.preset_dirty_lbl.pack(side="left", padx=(4, 0))
         self.preset_var = tk.StringVar()
         cb = ttk.Combobox(top, textvariable=self.preset_var, values=list(C.PRESETS), state="readonly",
                           width=24)
@@ -523,20 +532,69 @@ class App:
         return out
 
     def _changed(self, k=None):
+        if self._suspend_changes:
+            self.dirty = True
+            return
+        if k is not None and k in self.vars:
+            try:
+                self._panel_params[k] = self.vars[k].get()
+            except (tk.TclError, ValueError):
+                self._panel_params[k] = C.DEFAULTS.get(k)
         self.dirty = True
         if not getattr(self, "_loading_key", False) and self.keys and (k is None or k in self._keyed_params()):
             self.key_edit_dirty = True
         if self._restoring:
             return
-        # запоминаем шаг для Ctrl+Z, когда крутилку отпустили (одно перетаскивание = один шаг)
+        self._mark_preset_dirty()
+        self._schedule_snapshot()
+
+    def _schedule_snapshot(self, delay=450):
+        """Отложенный снимок истории: одно перетаскивание ползунка — один шаг."""
         if self._snap_job is not None:
-            self.root.after_cancel(self._snap_job)
-        self._snap_job = self.root.after(450, self._push_snapshot)
+            try:
+                self.root.after_cancel(self._snap_job)
+            except tk.TclError:
+                pass
+        self._snap_job = self.root.after(delay, self._push_snapshot)
+
+    def _commit_snapshot(self):
+        """Сразу фиксирует шаг истории (для ключей и других дискретных действий)."""
+        if self._snap_job is not None:
+            try:
+                self.root.after_cancel(self._snap_job)
+            except tk.TclError:
+                pass
+            self._snap_job = None
+        self._push_snapshot()
+
+    def _key_settings_changed(self):
+        self.dirty = True
+        if self._restoring or self._suspend_changes:
+            return
+        self._mark_preset_dirty()
+        self._schedule_snapshot()
+
+    def _set_preset_dirty(self, dirty):
+        self._preset_dirty = bool(dirty)
+        if hasattr(self, "preset_dirty_lbl"):
+            self.preset_dirty_lbl.configure(text="●" if dirty else "")
+
+    def _mark_preset_dirty(self):
+        if self.preset_var.get():
+            self._set_preset_dirty(True)
 
     # ------------------------------------------------------------ отмена / повтор
+    def _state(self):
+        return {
+            "params": self.params(),
+            "keys": copy.deepcopy(self.keys),
+            "ease": self.key_ease.get(),
+            "anim": bool(self.anim_var.get()),
+        }
+
     def _push_snapshot(self):
         self._snap_job = None
-        snap = self.params()
+        snap = self._state()
         if self.hist_pos >= 0 and self.history[self.hist_pos] == snap:
             return
         self.history = self.history[:self.hist_pos + 1] + [snap]
@@ -545,18 +603,23 @@ class App:
         self.hist_pos = len(self.history) - 1
         self._update_undo_buttons()
 
-    def _restore(self, snap):
+    def _restore(self, state):
         self._restoring = True
         try:
-            self.apply_params(snap)
+            self.apply_params(state["params"])
+            self.keys = copy.deepcopy(state["keys"])
+            self.key_ease.set(state["ease"])
+            self.anim_var.set(state["anim"])
         finally:
             self._restoring = False
+        self.key_edit_dirty = False
         self.preset_var.set("")
+        self._set_preset_dirty(False)
+        self.dirty = True
 
     def undo(self):
         if self._snap_job is not None:          # недописанный шаг сначала зафиксировать
-            self.root.after_cancel(self._snap_job)
-            self._push_snapshot()
+            self._commit_snapshot()
         if self.hist_pos <= 0:
             self.status("Отменять больше нечего.")
             return
@@ -602,7 +665,7 @@ class App:
         if len(c) == 7 and c.startswith("#"):
             try:
                 T.paint_color_button(self.color_buttons[k], c)
-            except tk.TclError:
+            except (tk.TclError, ValueError):
                 pass
 
     def pick_color(self, k):
@@ -624,14 +687,19 @@ class App:
                 self.vars["logo_on"].set(True)
 
     # ============================================================ параметры
-    def params(self):
+    def _read_panel(self):
         p = {}
         for k, v in self.vars.items():
             try:
                 p[k] = v.get()
             except (tk.TclError, ValueError):
-                p[k] = C.DEFAULTS[k]
+                p[k] = C.DEFAULTS.get(k)
         return p
+
+    def params(self):
+        if not self._panel_params:
+            self._panel_params = self._read_panel()
+        return dict(self._panel_params)
 
     def full_params(self):
         """Настройки панели + ключевые кадры (для рендера, сохранения и проигрывания анимации)."""
@@ -684,6 +752,7 @@ class App:
         same = [k for k in self.keys if set(snap) & set(k["p"])]
         hint = "" if len(same) > 1 else " Перейдите в другой момент, измените настройки и поставьте ещё ключ."
         self.status(msg + hint)
+        self._commit_snapshot()
 
     def _load_key(self, i):
         k = self.keys[i]
@@ -738,16 +807,19 @@ class App:
             if key["p"]:
                 self.dirty = True
                 self.status(f"Из ключа {i + 1} убрано «{scope}». Осталось: {', '.join(key['s'])}.")
+                self._commit_snapshot()
                 return
         del self.keys[i]
         self.dirty = True
         self.status(f"Ключ удалён. Осталось: {len(self.keys)}.")
+        self._commit_snapshot()
 
     def clear_keys(self):
         if self.keys and messagebox.askyesno("Ключи", f"Удалить все ключи ({len(self.keys)})?"):
             self.keys = []
             self.dirty = True
             self.status("Ключи удалены — снова действуют просто настройки панели.")
+            self._commit_snapshot()
 
     def _key_x(self, t, w):
         pad = 9
@@ -774,6 +846,7 @@ class App:
                 del self.keys[i]
                 self.dirty = True
                 self.status(f"Ключ удалён. Осталось: {len(self.keys)}.")
+                self._commit_snapshot()
                 return
 
     def seek_to(self, t):
@@ -833,17 +906,25 @@ class App:
                 if opt.startswith(res + " ") and opt != C.RES_PILLAR:
                     p["out_res"] = opt
                     break
-        for k, v in p.items():
-            if k in self.vars:
-                try:
-                    self.vars[k].set(v)
-                except tk.TclError:
-                    pass
+        self._suspend_changes = True
+        try:
+            for k, v in p.items():
+                if k in self.vars:
+                    try:
+                        self.vars[k].set(v)
+                    except tk.TclError:
+                        pass
+        finally:
+            self._suspend_changes = False
+        self._panel_params = self._read_panel()
         self.renderer.reset()
         self.dirty = True
+        if not self._restoring:
+            self._schedule_snapshot()
 
     def load_preset(self, name):
         self.preset_var.set(name)
+        self._set_preset_dirty(False)
         p = C.preset_params(name, base=self.params())
         kf = p.pop("keyframes", None)
         self.apply_params(p)
@@ -861,6 +942,8 @@ class App:
             self.key_edit_dirty = False
         self.dirty = True
         self.status(f"Пресет «{name}». Крутите что угодно — превью меняется сразу." + extra)
+        self._commit_snapshot()
+        self._set_preset_dirty(False)
 
     def randomize_tab(self):
         """Случайные значения только на открытой вкладке, остальное не трогается."""
@@ -886,12 +969,16 @@ class App:
             what = f"«{tab_name}»"
         self.apply_params(new)
         self.preset_var.set("")
+        self._set_preset_dirty(False)
         self.status(f"Случайные значения только на вкладке {what}. Не понравилось — Ctrl+Z.")
+        self._commit_snapshot()
 
     def randomize(self):
         self.apply_params(C.random_params(self.params()))
         self.preset_var.set("")
+        self._set_preset_dirty(False)
         self.status("Случайная комбинация. Понравилось — сохраните настройки в файл.")
+        self._commit_snapshot()
 
     def save_json(self):
         path = filedialog.asksaveasfilename(defaultextension=".json", filetypes=[("Настройки", "*.json")],
@@ -916,7 +1003,9 @@ class App:
                     self.anim_var.set(bool(kf.get("on", True)))
                 self.key_edit_dirty = False
                 self.preset_var.set("")
+                self._set_preset_dirty(False)
                 self.status("Настройки загружены: " + path + (f" (ключей: {len(self.keys)})" if self.keys else ""))
+                self._commit_snapshot()
             except Exception as ex:
                 messagebox.showerror("Ошибка", str(ex))
 
@@ -1027,9 +1116,14 @@ class App:
 
     # =========================================================== транспорт
     def clip_range(self):
-        p = self.params()
-        s = max(0.0, float(p["clip_start"]))
-        e = min(self.feat.duration, s + max(0.5, float(p["clip_len"])))
+        try:
+            s = max(0.0, float(self._panel_params["clip_start"]))
+            length = max(0.5, float(self._panel_params["clip_len"]))
+        except (KeyError, TypeError, ValueError):
+            p = self.params()
+            s = max(0.0, float(p["clip_start"]))
+            length = max(0.5, float(p["clip_len"]))
+        e = min(self.feat.duration, s + length)
         return s, e
 
     def play_end(self):

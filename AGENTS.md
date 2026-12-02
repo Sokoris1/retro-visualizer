@@ -5,8 +5,8 @@ Windows-focused retro audio visualizer: Tkinter UI, moderngl/GLSL GPU rendering 
 ## Run and verify
 
 - GUI starts only with zero arguments: `python visualizer.py` (needs a display and OpenGL 3.3).
-- Setup: `pip install -r requirements.txt`, then `pip install pygame-ce`; `start.bat` checks/installs both and launches.
-- `pygame` is not in `requirements.txt`; it only enables preview audio. Exported audio (when enabled) is muxed by ffmpeg from the source file.
+- Setup: `pip install -r requirements.txt`; `start.bat` checks/installs missing packages and launches.
+- `pygame-ce` enables preview audio. Exported audio (when enabled) is muxed by ffmpeg from the source file.
 - Any argument, even `--help`, bypasses the GUI and calls `gpu.main_cli`: `--preset`, `--config`, `--audio`, `--start`, `--len`, `--res`, `--out`, `--png <seconds>`.
 - Frame smoke test (uses the built-in demo beat, no audio): `python visualizer.py --png 0 --out frame.png`
 - Clip render: `python visualizer.py --preset "Analog horror: VHS" --audio input.mp4 --start 10 --len 5 --out out.mp4`
@@ -26,6 +26,7 @@ Windows-focused retro audio visualizer: Tkinter UI, moderngl/GLSL GPU rendering 
 - `render`-tab keys are not keyframeable (`RENDER_KEYS`) and are preserved across preset loads by `preset_params`.
 - Keyframes live in the special `keyframes` dict with times relative to `clip_start`; `GPURenderer.render()` applies `C.eval_keys()` itself, so new drawing code should not pre-apply keys. Numbers and colors interpolate; bools and choices step.
 - `random_params` deliberately preserves render keys, text values and file paths; keep that behavior when extending it.
+- `App` caches panel values in `_panel_params`: `_changed()` updates one key, `apply_params()` refreshes all once. Undo history stores `{params, keys, ease, anim}`; use `_schedule_snapshot()` for slider edits and `_commit_snapshot()` for discrete actions such as key add/delete.
 - With keyframes, paused preview may intentionally show unsaved panel edits while playback/export follows the keys (`key_edit_dirty`); this mismatch is by design.
 
 ## Rendering notes

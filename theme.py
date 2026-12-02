@@ -111,6 +111,7 @@ def apply_theme(root):
     style.configure("Muted.TLabel", background=p["panel"], foreground=p["muted"])
     style.configure("Dim.TLabel", background=p["panel"], foreground=p["dim"])
     style.configure("Small.TLabel", background=p["panel"], foreground=p["muted"], font=FONTS["small"])
+    style.configure("Dirty.TLabel", background=p["panel"], foreground=p["amber"], font=FONTS["small"])
     style.configure("Mono.TLabel", background=p["panel"], foreground=p["muted"], font=FONTS["mono_small"])
     style.configure("AppMono.TLabel", background=p["ink"], foreground=p["muted"], font=FONTS["mono_small"])
     style.configure("Title.TLabel", background=p["ink"], foreground=p["text"], font=FONTS["title"])
